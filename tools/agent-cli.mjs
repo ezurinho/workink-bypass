@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -30,9 +31,22 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MEMORY_DIR = '.agent';
 const MEMORY_FILE = '.agent/memory.json';
 const CORE_FILE = 'src/agent.js';
+const TEST_FILE = 'workink-bypass.test.js';
 const README_FILE = 'README.md';
 const CHANGELOG_FILE = 'CHANGELOG.md';
 const SUMS_FILE = 'SHA256SUMS.txt';
+const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/ezurinho/workink-bypass/main/' + SCRIPT_NAME;
+const CANONICAL_MATCHES = [
+  '*://work.ink/*',
+  '*://*.work.ink/*',
+  '*://workink.click/*',
+  '*://*.workink.click/*',
+  '*://workink.net/*',
+  '*://*.workink.net/*',
+  '*://workink.me/*',
+  '*://*.workink.me/*',
+  '*://*/direct/?*',
+];
 
 const SPANISH_PATTERN =
   /[áéíóúüñ¿¡]|\b(los|las|para|pero|tambien|desde|hasta|cuando|donde|porque|sobre|entre|esto|esta|este|del|que|como|muy|hay|fue|estan|una|uno|unos|unas)\b/i;
@@ -42,16 +56,16 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, checksums, syntax, docs, `node --test` results, CI files and deps.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`, where `rate` is the learned success rate of that action kind.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, repair memory. A dry run and blocked actions are skipped.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. An action that fails twice for the same context is blocked and skipped until a success clears it.',
+  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, userscript header, CI files and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, write round notes or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked and cooled down for 30 minutes (doubling up to 24 hours) before a retry.',
   '',
   '```bash',
   'node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn',
   'node tools/agent-cli.mjs run --dry-run   # show the decision, change nothing',
   'node tools/agent-cli.mjs run --json      # machine-readable report',
-  'node tools/agent-cli.mjs status          # hit rate, per-action stats, blocked list',
+  'node tools/agent-cli.mjs status          # hit rate, confidence per action, contexts, blocked list',
   'node tools/agent-cli.mjs reset-memory    # archive memory and start fresh',
   '```',
   '',
@@ -115,13 +129,16 @@ function saveMemory(memory) {
 }
 
 function runNode(args, timeout = 60000) {
+  const env = Object.assign({}, process.env, { NO_COLOR: '1', FORCE_COLOR: '0' });
+  delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_TEST_IPC;
   return spawnSync(process.execPath, args, {
     cwd: ROOT,
     encoding: 'utf8',
     timeout,
     windowsHide: true,
     shell: false,
-    env: Object.assign({}, process.env, { NO_COLOR: '1', FORCE_COLOR: '0' }),
+    env,
   });
 }
 
@@ -268,15 +285,20 @@ function checkBuildFreshness(scriptSource) {
 }
 
 function checkSyntax(rel) {
-  const res = runNode(['--check', rel], 20000);
-  if (res.status === 0 && !res.error) return { ok: true, detail: rel + ' syntax is ok' };
-  const text = (String(res.stderr || '') + ' ' + String(res.stdout || ''))
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .slice(0, 2)
-    .join(' ');
-  return { ok: false, detail: rel + ': ' + (text || (res.error ? res.error.message : 'syntax check failed')) };
+  const full = path.join(ROOT, rel);
+  if (!fs.existsSync(full)) return { ok: false, detail: rel + ' is missing' };
+  const source = toLf(fs.readFileSync(full, 'utf8'));
+  try {
+    new vm.Script(source, { filename: rel });
+    return { ok: true, detail: rel + ' syntax is ok' };
+  } catch (err) {
+    const text = String(err && err.message ? err.message : err)
+      .split('\n')
+      .slice(0, 2)
+      .join(' ')
+      .slice(0, 200);
+    return { ok: false, detail: rel + ': ' + (text || 'syntax check failed') };
+  }
 }
 
 function checkChecksums() {
@@ -441,6 +463,29 @@ function checkEnglish(files) {
     : { name: 'english_check', ok: true, detail: 'docs and userscript are in English' };
 }
 
+function memoryIssues(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ['memory file is not an object'];
+  const issues = [];
+  if (raw.version !== core.MEMORY_VERSION) issues.push('memory version is ' + raw.version);
+  if (!raw.stats || typeof raw.stats !== 'object' || Array.isArray(raw.stats)) issues.push('memory has no stats object');
+  if (!Array.isArray(raw.blocked)) issues.push('memory has no blocked list');
+  if (!Array.isArray(raw.history)) issues.push('memory has no history list');
+  if (raw.contexts !== undefined && (!raw.contexts || typeof raw.contexts !== 'object' || Array.isArray(raw.contexts))) {
+    issues.push('memory contexts is not an object');
+  }
+  if (raw.cycles !== undefined && !Number.isFinite(Number(raw.cycles))) issues.push('memory cycles is not a number');
+  if (
+    raw.last_observation !== undefined &&
+    (!raw.last_observation || typeof raw.last_observation !== 'object' || Array.isArray(raw.last_observation))
+  ) {
+    issues.push('memory last_observation is not an object');
+  }
+  if (raw.last_tests !== undefined && (!raw.last_tests || typeof raw.last_tests !== 'object' || typeof raw.last_tests.fingerprint !== 'string')) {
+    issues.push('memory last_tests is not valid');
+  }
+  return issues;
+}
+
 function checkMemoryFile() {
   const file = path.join(ROOT, MEMORY_FILE);
   if (!fs.existsSync(file)) return { name: 'memory_valid', ok: true, detail: 'memory file will be created on first run' };
@@ -450,16 +495,106 @@ function checkMemoryFile() {
   } catch (err) {
     return { name: 'memory_valid', ok: false, detail: 'memory file is not valid JSON' };
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { name: 'memory_valid', ok: false, detail: 'memory file is not an object' };
+  const issues = memoryIssues(raw);
+  if (issues.length) return { name: 'memory_valid', ok: false, detail: issues[0] };
+  return {
+    name: 'memory_valid',
+    ok: true,
+    detail:
+      'memory file is valid (' +
+      raw.history.length +
+      ' history entries, ' +
+      raw.blocked.length +
+      ' blocked, ' +
+      (Number(raw.cycles) || 0) +
+      ' cycles)',
+  };
+}
+
+function parseUserscriptHeader(scriptSource) {
+  const text = toLf(scriptSource);
+  const start = text.indexOf('// ==UserScript==');
+  const end = text.indexOf('// ==/UserScript==');
+  if (start < 0 || end < 0 || end <= start) return null;
+  const lines = text.slice(start, end).split('\n');
+  const meta = {};
+  const matches = [];
+  lines.forEach((line) => {
+    const m = /^\/\/\s*@([A-Za-z-]+)(?:\s+(.*))?$/.exec(line.trim());
+    if (!m) return;
+    const key = m[1];
+    const value = (m[2] || '').trim();
+    if (key === 'match') {
+      if (value && !matches.includes(value)) matches.push(value);
+      return;
+    }
+    if (!(key in meta)) meta[key] = value;
+  });
+  return { meta, matches };
+}
+
+function checkUserscriptHeader(scriptSource) {
+  const header = parseUserscriptHeader(scriptSource);
+  if (!header) return { name: 'userscript_header', ok: false, detail: 'userscript header block is missing' };
+  const issues = [];
+  ['name', 'namespace', 'version', 'description', 'author', 'run-at', 'grant', 'downloadURL', 'updateURL'].forEach((key) => {
+    if (!header.meta[key]) issues.push('missing @' + key);
+  });
+  if (header.meta.downloadURL && header.meta.downloadURL !== SCRIPT_RAW_URL) {
+    issues.push('@downloadURL does not point to ' + SCRIPT_RAW_URL);
   }
-  if (raw.version !== core.MEMORY_VERSION) return { name: 'memory_valid', ok: false, detail: 'memory version is ' + raw.version };
-  if (!raw.stats || typeof raw.stats !== 'object' || Array.isArray(raw.stats)) {
-    return { name: 'memory_valid', ok: false, detail: 'memory has no stats object' };
+  if (header.meta.updateURL && header.meta.updateURL !== SCRIPT_RAW_URL) {
+    issues.push('@updateURL does not point to ' + SCRIPT_RAW_URL);
   }
-  if (!Array.isArray(raw.blocked)) return { name: 'memory_valid', ok: false, detail: 'memory has no blocked list' };
-  if (!Array.isArray(raw.history)) return { name: 'memory_valid', ok: false, detail: 'memory has no history list' };
-  return { name: 'memory_valid', ok: true, detail: 'memory file is valid (' + raw.history.length + ' history entries)' };
+  if (!header.matches.length) issues.push('missing @match rules');
+  CANONICAL_MATCHES.forEach((rule) => {
+    if (!header.matches.includes(rule)) issues.push('missing @match ' + rule);
+  });
+  return {
+    name: 'userscript_header',
+    ok: issues.length === 0,
+    detail: issues.length
+      ? joinIssues(issues)
+      : 'userscript header has all metadata, update URLs and ' + header.matches.length + ' @match rules',
+  };
+}
+
+function roundNotesFile(version) {
+  return 'docs/research/round-' + (version || '0.0.0') + '.md';
+}
+
+function checkDocsRoundNotes(version) {
+  const rel = roundNotesFile(version);
+  const file = path.join(ROOT, rel);
+  if (!fs.existsSync(file)) return { name: 'docs_round_notes', ok: false, detail: rel + ' is missing' };
+  const text = toLf(fs.readFileSync(file, 'utf8'));
+  const issues = [];
+  if (!version || !new RegExp('^#\\s+Round\\s+' + escapeRegExp(version) + '(\\s|$)', 'm').test(text)) {
+    issues.push('missing "# Round ' + (version || '?') + '" heading');
+  }
+  if (!/^##\s+Changes\s*$/m.test(text)) issues.push('missing "## Changes" section');
+  if (!/^##\s+Agent\s*$/m.test(text)) issues.push('missing "## Agent" section');
+  if (version && !text.includes(version)) issues.push('missing version ' + version);
+  return {
+    name: 'docs_round_notes',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : rel + ' has round ' + version + ' notes',
+  };
+}
+
+function extractChangelogBullets(changelog, version) {
+  const text = toLf(changelog);
+  const start = new RegExp('^##\\s+' + escapeRegExp(version) + '(?:\\s|$)', 'm').exec(text);
+  if (!start) return [];
+  const rest = text.slice(start.index + start[0].length);
+  const next = rest.search(/\n##\s+/);
+  const body = next >= 0 ? rest.slice(0, next) : rest;
+  const out = [];
+  body.split('\n').forEach((line) => {
+    const m = /^\s*-\s+(.+?)\s*$/.exec(line);
+    if (m) out.push(m[1]);
+  });
+  return out;
 }
 
 /* ------------------------------------------------------------------ *
@@ -501,8 +636,56 @@ function runTests() {
     failed: failed === null ? (okExit ? 0 : Math.max(1, lastTestFailing.length)) : failed,
     skipped: skipped === null ? 0 : skipped,
     command: 'node --test',
+    failed_names: lastTestFailing.slice(0, 5),
   };
   if (!okExit && result.failed === 0) result.failed = 1;
+  return result;
+}
+
+function testsFingerprint() {
+  const files = [
+    TEST_FILE,
+    SCRIPT_NAME,
+    CORE_FILE,
+    SUMS_FILE,
+    'tools/agent-cli.mjs',
+    'tools/build.mjs',
+    'package.json',
+    README_FILE,
+    CHANGELOG_FILE,
+  ];
+  const parts = [];
+  files.forEach((rel) => {
+    parts.push(rel);
+    try {
+      parts.push(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    } catch (err) {
+      parts.push('missing');
+    }
+  });
+  return sha256(parts.join('\n'));
+}
+
+function runTestsCached() {
+  const fingerprint = testsFingerprint();
+  const memory = loadMemoryFile();
+  const saved = memory && memory.last_tests;
+  if (saved && saved.fingerprint === fingerprint && saved.result && typeof saved.result === 'object') {
+    const r = saved.result;
+    return {
+      total: Number(r.total) || 0,
+      passed: Number(r.passed) || 0,
+      failed: Number(r.failed) || 0,
+      skipped: Number(r.skipped) || 0,
+      command: 'node --test (cached)',
+      failed_names: Array.isArray(r.failed_names) ? r.failed_names.slice(0, 5) : [],
+      cached: true,
+      fingerprint,
+    };
+  }
+  const result = runTests();
+  result.cached = false;
+  result.fingerprint = fingerprint;
   return result;
 }
 
@@ -574,25 +757,33 @@ function observe() {
   const coreSource = readText(CORE_FILE);
   const defaultConfig = parseDefaultConfig(scriptSource);
   const versions = readVersions(scriptSource, readme, changelog);
-  const tests = runTests();
+  const tests = runTestsCached();
   const checks = [];
 
   checks.push(checkVersionConsistency(versions));
   checks.push(checkBuildFreshness(scriptSource));
   checks.push(Object.assign({ name: 'agent_core_syntax' }, checkSyntax(CORE_FILE)));
   checks.push(Object.assign({ name: 'userscript_syntax' }, checkSyntax(SCRIPT_NAME)));
+  checks.push(Object.assign({ name: 'tests_syntax' }, checkSyntax(TEST_FILE)));
   checks.push(checkChecksums());
   checks.push({
     name: 'tests_pass',
     ok: tests.total > 0 && tests.failed === 0,
     detail:
       tests.total > 0
-        ? tests.passed + '/' + tests.total + ' tests passed' + (tests.skipped ? ', ' + tests.skipped + ' skipped' : '')
+        ? tests.passed +
+          '/' +
+          tests.total +
+          ' tests passed' +
+          (tests.skipped ? ', ' + tests.skipped + ' skipped' : '') +
+          (tests.cached ? ' (cached)' : '')
         : 'no tests ran' + (tests.failed ? ' (failed)' : ''),
   });
   checks.push(checkDocsReadme(readme, versions.package, defaultConfig));
   checks.push(checkDocsChangelog(changelog, versions.package));
+  checks.push(checkDocsRoundNotes(versions.package));
   checks.push(checkReadmeTruth(readme, defaultConfig, scriptSource));
+  checks.push(checkUserscriptHeader(scriptSource));
   checks.push(
     checkEnglish([
       { name: README_FILE, text: readme },
@@ -609,6 +800,10 @@ function observe() {
   });
   lastTestFailing.slice(0, 5).forEach((name) => errors.push('test failed: ' + name));
   if (lastTestError) errors.push('tests: ' + lastTestError);
+  if (tests.cached && tests.failed > 0) {
+    (tests.failed_names || []).slice(0, 5).forEach((name) => errors.push('test failed: ' + name));
+    errors.push('tests: cached result has ' + tests.failed + ' failure(s)');
+  }
 
   return {
     scope: 'repo',
@@ -654,7 +849,7 @@ function rules(observation) {
       MEMORY_FILE,
       'Repair agent memory file',
       checks.memory_valid.detail,
-      0.85,
+      0.92,
       'memory file is valid JSON with the agent schema'
     );
   }
@@ -672,6 +867,17 @@ function rules(observation) {
       reason,
       0.9,
       'embedded agent core matches src/agent.js, syntax is ok and checksums are current'
+    );
+  }
+
+  if (checks.userscript_header && !checks.userscript_header.ok) {
+    add(
+      'fix_userscript_header',
+      SCRIPT_NAME,
+      'Fix userscript header',
+      checks.userscript_header.detail,
+      0.88,
+      'userscript header has all metadata, update URLs and match rules'
     );
   }
 
@@ -709,6 +915,18 @@ function rules(observation) {
       checks.readme_truth.detail,
       0.7,
       'README matches hosts, storage keys, shortcuts and defaults in code'
+    );
+  }
+
+  if (checks.docs_round_notes && !checks.docs_round_notes.ok) {
+    const version = (observation && observation.version) || 'this version';
+    add(
+      'write_round_notes',
+      roundNotesFile(observation && observation.version),
+      'Write round notes for ' + version,
+      checks.docs_round_notes.detail,
+      0.45,
+      roundNotesFile(observation && observation.version) + ' has round notes'
     );
   }
 
@@ -883,6 +1101,148 @@ const actions = {
     };
   },
 
+  fix_userscript_header(candidate, options = {}) {
+    const script = readText(SCRIPT_NAME);
+    if (!script) return { ok: false, changed: [], detail: SCRIPT_NAME + ' is missing' };
+    const lines = script.split('\n');
+    const start = lines.findIndex((line) => line.trim() === '// ==UserScript==');
+    const end = lines.findIndex((line, index) => index > start && line.trim() === '// ==/UserScript==');
+    if (start < 0 || end < 0) {
+      return { ok: false, changed: [], detail: 'userscript header block is missing' };
+    }
+    const head = lines.slice(start, end);
+    const metaLine = (key, value) => '// @' + key.padEnd(13) + value;
+    let touched = false;
+
+    ['downloadURL', 'updateURL'].forEach((key) => {
+      const re = new RegExp('^\\s*//\\s*@' + key + '\\b');
+      const idx = head.findIndex((line) => re.test(line));
+      const desired = metaLine(key, SCRIPT_RAW_URL);
+      if (idx >= 0) {
+        if (head[idx].trim() !== desired.trim()) {
+          head[idx] = desired;
+          touched = true;
+        }
+      } else {
+        head.push(desired);
+        touched = true;
+      }
+    });
+
+    const present = new Set();
+    head.forEach((line) => {
+      const m = /^\s*\/\/\s*@match\s+(.+?)\s*$/.exec(line);
+      if (m) present.add(m[1]);
+    });
+    CANONICAL_MATCHES.forEach((rule) => {
+      if (present.has(rule)) return;
+      const desired = metaLine('match', rule);
+      let lastMatch = -1;
+      head.forEach((line, index) => {
+        if (/^\s*\/\/\s*@match\s+/.test(line)) lastMatch = index;
+      });
+      if (lastMatch >= 0) head.splice(lastMatch + 1, 0, desired);
+      else head.push(desired);
+      present.add(rule);
+      touched = true;
+    });
+
+    if (!touched) return { ok: true, changed: [], detail: 'userscript header is already current' };
+    const next = lines.slice(0, start).concat(head, lines.slice(end)).join('\n');
+    const check = checkUserscriptHeader(next);
+    if (!check.ok) {
+      return { ok: false, changed: [], detail: 'could not repair userscript header: ' + check.detail };
+    }
+    if (options.dryRun) {
+      return { ok: true, changed: [SCRIPT_NAME], detail: 'dry run: would repair userscript header metadata' };
+    }
+    writeIfChanged(SCRIPT_NAME, next);
+    return { ok: true, changed: [SCRIPT_NAME], detail: 'repaired userscript header metadata' };
+  },
+
+  write_round_notes(candidate, options = {}) {
+    let version = '';
+    try {
+      const pkg = JSON.parse(readText('package.json'));
+      version = typeof pkg.version === 'string' ? pkg.version : '';
+    } catch (err) {
+      version = '';
+    }
+    if (!version) return { ok: false, changed: [], detail: 'package.json has no version' };
+    const rel = roundNotesFile(version);
+    const file = path.join(ROOT, rel);
+    if (fs.existsSync(file)) {
+      const existing = checkDocsRoundNotes(version);
+      if (existing.ok) return { ok: true, changed: [], detail: rel + ' is already current' };
+      return {
+        ok: false,
+        changed: [],
+        detail: rel + ' exists but is incomplete (' + existing.detail + '); edit it by hand',
+      };
+    }
+    const changes = extractChangelogBullets(readText(CHANGELOG_FILE), version);
+    const observation = options.observation || {};
+    const checks = Array.isArray(observation.checks) ? observation.checks : [];
+    const okChecks = checks.filter((check) => check && check.ok).length;
+    const failed = checks
+      .filter((check) => check && !check.ok && check.name !== 'docs_round_notes')
+      .map((check) => check.name);
+    const tests = observation.tests || {};
+    const memory = loadMemoryFile();
+    const summary = core.summarizeMemory(memory);
+    const lines = [
+      '# Round ' + version + ' — ' + todayUtc(),
+      '',
+      'Work.ink Bypass ' + version + ' round notes. Written by the repo agent from the changelog and the real checks.',
+      '',
+      '## Changes',
+    ];
+    if (changes.length) changes.forEach((item) => lines.push('- ' + item));
+    else lines.push('- Version ' + version + '.');
+    lines.push('');
+    lines.push('## Checks');
+    lines.push(
+      '- ' +
+        okChecks +
+        '/' +
+        checks.length +
+        ' repo checks ok before this note' +
+        (failed.length ? ' (failed: ' + failed.join(', ') + ')' : '')
+    );
+    lines.push('- Tests: ' + (Number(tests.passed) || 0) + '/' + (Number(tests.total) || 0) + ' passed');
+    lines.push('');
+    lines.push('## Agent');
+    lines.push('```text');
+    lines.push(core.formatReportLine('Write round notes', memory));
+    lines.push('```');
+    lines.push('');
+    lines.push(
+      'Before this cycle: ' +
+        summary.wins +
+        ' wins in ' +
+        summary.tries +
+        ' tries (' +
+        Math.round(summary.hit_rate * 100) +
+        '%), ' +
+        summary.blocked_count +
+        ' blocked, ' +
+        summary.cycles +
+        ' recorded cycle(s).'
+    );
+    lines.push('');
+    const text = lines.join('\n');
+    if (options.dryRun) return { ok: true, changed: [rel], detail: 'dry run: would write ' + rel };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    const check = checkDocsRoundNotes(version);
+    if (!check.ok) return { ok: false, changed: [rel], detail: 'wrote ' + rel + ' but the check failed: ' + check.detail };
+    return {
+      ok: true,
+      changed: [rel],
+      detail: 'wrote ' + rel + ' with ' + changes.length + ' change note(s)',
+    };
+  },
+
   repair_agent_memory(candidate, options = {}) {
     const file = path.join(ROOT, MEMORY_FILE);
     if (!fs.existsSync(file)) {
@@ -893,16 +1253,7 @@ const actions = {
     let corrupt = false;
     try {
       const raw = JSON.parse(toLf(fs.readFileSync(file, 'utf8')));
-      corrupt = !(
-        raw &&
-        typeof raw === 'object' &&
-        !Array.isArray(raw) &&
-        raw.version === core.MEMORY_VERSION &&
-        raw.stats &&
-        typeof raw.stats === 'object' &&
-        Array.isArray(raw.blocked) &&
-        Array.isArray(raw.history)
-      );
+      corrupt = memoryIssues(raw).length > 0;
     } catch (err) {
       corrupt = true;
     }
@@ -989,6 +1340,7 @@ function main(argv) {
         obs.tests.passed +
         '/' +
         obs.tests.total +
+        (obs.tests.cached ? ' (cached)' : '') +
         ', version ' +
         obs.version
     );
@@ -999,6 +1351,9 @@ function main(argv) {
           ' (skipped)'
       );
     }
+    if (report.explored) {
+      console.log('explore: the top action was blocked or cooling down, picked the next best');
+    }
     if (report.chosen) {
       console.log(
         'chosen: ' +
@@ -1007,6 +1362,9 @@ function main(argv) {
           report.chosen.score.toFixed(3) +
           ', base ' +
           report.chosen.base +
+          ', learned ' +
+          Number(report.chosen.learned_rate || 0).toFixed(3) +
+          (report.chosen.retry ? ', cooldown retry' : '') +
           ') — ' +
           report.chosen.reason
       );
@@ -1036,7 +1394,19 @@ function main(argv) {
       return 0;
     }
     const pct = Math.round(summary.hit_rate * 100);
-    console.log('hit rate ' + pct + '% (' + summary.wins + '/' + summary.tries + ') · ' + summary.blocked_count + ' blocked');
+    console.log(
+      'hit rate ' +
+        pct +
+        '% (' +
+        summary.wins +
+        '/' +
+        summary.tries +
+        ') · ' +
+        summary.blocked_count +
+        ' blocked · ' +
+        summary.cycles +
+        ' cycle(s)'
+    );
     const kinds = Object.keys(summary.per_kind);
     if (!kinds.length) {
       console.log('kinds: none yet');
@@ -1052,15 +1422,50 @@ function main(argv) {
             stat.losses +
             ' loss(es), rate ' +
             stat.rate.toFixed(3) +
+            ', recent ' +
+            stat.recent.toFixed(3) +
+            ', confidence ' +
+            Math.round(stat.confidence * 100) +
+            '% (' +
+            stat.tries +
+            ' tries), streak ' +
+            stat.streak +
             ', last ' +
             (stat.last || 'never')
         );
+        Object.keys(stat.contexts || {}).forEach((context) => {
+          const ctx = stat.contexts[context];
+          console.log(
+            '    [' +
+              context +
+              ']: ' +
+              ctx.wins +
+              ' win(s), ' +
+              ctx.losses +
+              ' loss(es), rate ' +
+              ctx.rate.toFixed(3) +
+              ', recent ' +
+              ctx.recent.toFixed(3) +
+              ', confidence ' +
+              Math.round(ctx.confidence * 100) +
+              '%, streak ' +
+              ctx.streak
+          );
+        });
       });
     }
     if (summary.blocked_count) {
       summary.blocked.forEach((entry) => {
         console.log(
-          '  blocked: ' + entry.kind + ' [' + entry.context + '] after ' + entry.failures + ' failures since ' + (entry.since || '?')
+          '  blocked: ' +
+            entry.kind +
+            ' [' +
+            entry.context +
+            '] after ' +
+            entry.failures +
+            ' failures since ' +
+            (entry.since || '?') +
+            (entry.retry_after ? ', retry after ' + entry.retry_after : '')
         );
       });
     } else {

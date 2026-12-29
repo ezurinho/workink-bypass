@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.0 — 2026-12-29
+
+### Added
+- Repo agent learning upgrade: context-aware success rates, a recency-weighted rate that reacts faster, a failure streak counter that resets on success, and a cooldown before a blocked action is retried.
+- Cooldown: a blocked action waits 30 minutes before a retry. Each extra failure doubles the wait, up to 24 hours. A success clears the block.
+- Exploration: when the top action is blocked or cooling down, the agent picks the next best action and marks it as explored.
+- Per-action confidence, recent rate, streak and per-context stats in `status`.
+- Every cycle is recorded in memory (`cycles` and `last_observation`) even when there is nothing to fix.
+- New checks: userscript header (metadata, update URLs and match rules), test file syntax and round notes.
+- New actions: `fix_userscript_header` and `write_round_notes`. The second writes `docs/research/round-<version>.md` from the changelog and the real checks.
+- Faster observation: in-process syntax checks and a cached `node --test` result keyed by a file fingerprint saved in memory.
+- Round notes for 1.4.0 in `docs/research/round-1.4.0.md`.
+
+### Changed
+- Decision rules: memory repair has higher priority; round notes are a low-priority housekeeping action so the agent never sits idle.
+- `normalizeMemory` repairs the new fields and rebuilds context stats from old history.
+- README repo agent section describes the new learning, checks and actions.
+- Tests: new tests for context rates, recency weighting, streaks, cooldown, exploration, confidence, cycle recording, the test cache, userscript header repair and round notes.
+
 ## 1.3.0 — 2026-12-29
 
 ### Added

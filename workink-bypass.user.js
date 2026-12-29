@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.3.0
+// @version      1.4.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.3.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.4.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -518,6 +518,13 @@
     var MEMORY_VERSION = 1;
     var HISTORY_LIMIT = 200;
     var BLOCK_AFTER_FAILURES = 2;
+    var COOLDOWN_MS = 30 * 60 * 1000;
+    var COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
+    var RECENCY_ALPHA = 0.35;
+    var CONTEXT_WEIGHT = 0.5;
+    var RECENCY_WEIGHT = 0.4;
+    var CONFIDENCE_PRIOR = 4;
+    var EXPLORE_PENALTY = 0.5;
 
     var BROWSER_KEYS = {
       config: 'wi-bypass-config',
@@ -551,6 +558,19 @@
       return new Date().toISOString();
     }
 
+    function parseTime(value) {
+      if (value instanceof Date) {
+        var t = value.getTime();
+        return Number.isFinite(t) ? t : NaN;
+      }
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value) {
+        var ms = Date.parse(value);
+        return Number.isFinite(ms) ? ms : NaN;
+      }
+      return NaN;
+    }
+
     function clamp01(value) {
       var n = Number(value);
       if (!Number.isFinite(n)) return 0;
@@ -570,13 +590,71 @@
     }
 
     function normalizeStat(stat) {
-      var out = { wins: 0, losses: 0, tries: 0, last: null };
+      var out = { wins: 0, losses: 0, tries: 0, last: null, ema: 0.5, streak: 0 };
       if (!isObject(stat)) return out;
       out.wins = toCount(stat.wins);
       out.losses = toCount(stat.losses);
       out.tries = Math.max(toCount(stat.tries), out.wins + out.losses);
       out.last = typeof stat.last === 'string' ? stat.last : null;
+      if (Number.isFinite(Number(stat.ema))) {
+        out.ema = round4(clamp01(Number(stat.ema)));
+      } else if (out.wins + out.losses > 0) {
+        out.ema = round4((out.wins + 1) / (out.wins + out.losses + 2));
+      }
+      out.streak = toCount(stat.streak);
       return out;
+    }
+
+    function normalizeContexts(raw) {
+      var out = {};
+      if (!isObject(raw)) return out;
+      Object.keys(raw).forEach(function (kind) {
+        if (!kind || !isObject(raw[kind])) return;
+        var map = {};
+        Object.keys(raw[kind]).forEach(function (context) {
+          if (!isObject(raw[kind][context])) return;
+          map[context] = normalizeStat(raw[kind][context]);
+        });
+        if (Object.keys(map).length) out[kind] = map;
+      });
+      return out;
+    }
+
+    function rebuildContextsFromHistory(history) {
+      var out = {};
+      (Array.isArray(history) ? history : []).forEach(function (item) {
+        if (!item || !item.kind) return;
+        var kind = item.kind;
+        var context = contextOf(item);
+        if (!isObject(out[kind])) out[kind] = {};
+        var stat = isObject(out[kind][context])
+          ? out[kind][context]
+          : { wins: 0, losses: 0, tries: 0, last: null, ema: 0.5, streak: 0 };
+        stat.tries += 1;
+        if (item.ok) {
+          stat.wins += 1;
+          stat.streak = 0;
+          stat.ema = round4(stat.ema + RECENCY_ALPHA * (1 - stat.ema));
+        } else {
+          stat.losses += 1;
+          stat.streak += 1;
+          stat.ema = round4(stat.ema + RECENCY_ALPHA * (0 - stat.ema));
+        }
+        if (item.ts) stat.last = item.ts;
+        out[kind][context] = stat;
+      });
+      return out;
+    }
+
+    function cooldownMs(failures) {
+      var extra = Math.max(0, toCount(failures) - BLOCK_AFTER_FAILURES);
+      return Math.min(COOLDOWN_MS * Math.pow(2, extra), COOLDOWN_MAX_MS);
+    }
+
+    function retryAfterIso(ts, failures) {
+      var ms = parseTime(ts);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + cooldownMs(failures)).toISOString();
     }
 
     function findBlocked(list, kind, context) {
@@ -584,6 +662,49 @@
         if (list[i] && list[i].kind === kind && list[i].context === context) return list[i];
       }
       return null;
+    }
+
+    function normalizeObservationSummary(raw) {
+      if (!isObject(raw)) return null;
+      return {
+        ts: typeof raw.ts === 'string' ? raw.ts : '',
+        version: typeof raw.version === 'string' ? raw.version : '',
+        checks_ok: toCount(raw.checks_ok),
+        checks_total: toCount(raw.checks_total),
+        failed: Array.isArray(raw.failed)
+          ? raw.failed.filter(function (item) {
+              return typeof item === 'string' && item;
+            }).slice(0, 10)
+          : [],
+        tests: isObject(raw.tests)
+          ? {
+              passed: toCount(raw.tests.passed),
+              total: toCount(raw.tests.total),
+              failed: toCount(raw.tests.failed),
+            }
+          : { passed: 0, total: 0, failed: 0 },
+        action: typeof raw.action === 'string' && raw.action ? raw.action : null,
+        ok: typeof raw.ok === 'boolean' ? raw.ok : null,
+      };
+    }
+
+    function normalizeLastTests(raw) {
+      if (!isObject(raw) || typeof raw.fingerprint !== 'string' || !raw.fingerprint || !isObject(raw.result)) return null;
+      return {
+        fingerprint: raw.fingerprint,
+        result: {
+          total: toCount(raw.result.total),
+          passed: toCount(raw.result.passed),
+          failed: toCount(raw.result.failed),
+          skipped: toCount(raw.result.skipped),
+          command: typeof raw.result.command === 'string' ? raw.result.command : 'node --test',
+          failed_names: Array.isArray(raw.result.failed_names)
+            ? raw.result.failed_names.filter(function (item) {
+                return typeof item === 'string' && item;
+              }).slice(0, 5)
+            : [],
+        },
+      };
     }
 
     function normalizeMemory(raw) {
@@ -604,12 +725,15 @@
           var failures = toCount(entry.failures);
           if (failures < BLOCK_AFTER_FAILURES) return;
           var existing = findBlocked(mem.blocked, entry.kind, context);
-          var since = typeof entry.since === 'string' ? entry.since : null;
+          var since = typeof entry.since === 'string' && entry.since ? entry.since : null;
+          var retryAfter = typeof entry.retry_after === 'string' && entry.retry_after ? entry.retry_after : null;
+          if (!retryAfter && since) retryAfter = retryAfterIso(since, failures);
           if (existing) {
             existing.failures = Math.max(existing.failures, failures);
             existing.since = existing.since || since;
+            existing.retry_after = existing.retry_after || retryAfter;
           } else {
-            mem.blocked.push({ kind: entry.kind, context: context, failures: failures, since: since });
+            mem.blocked.push({ kind: entry.kind, context: context, failures: failures, since: since, retry_after: retryAfter });
           }
         });
       }
@@ -635,6 +759,26 @@
         }
       }
 
+      if (isObject(raw.contexts)) {
+        var contexts = normalizeContexts(raw.contexts);
+        if (Object.keys(contexts).length) mem.contexts = contexts;
+      } else if (mem.history.length) {
+        var rebuilt = rebuildContextsFromHistory(mem.history);
+        if (Object.keys(rebuilt).length) mem.contexts = rebuilt;
+      }
+
+      if (raw.cycles !== undefined && Number.isFinite(Number(raw.cycles))) {
+        mem.cycles = toCount(raw.cycles);
+      }
+      if (isObject(raw.last_observation)) {
+        var summary = normalizeObservationSummary(raw.last_observation);
+        if (summary) mem.last_observation = summary;
+      }
+      if (isObject(raw.last_tests)) {
+        var lastTests = normalizeLastTests(raw.last_tests);
+        if (lastTests) mem.last_tests = lastTests;
+      }
+
       return mem;
     }
 
@@ -644,6 +788,40 @@
       var wins = stat ? toCount(stat.wins) : 0;
       var losses = stat ? toCount(stat.losses) : 0;
       return (wins + 1) / (wins + losses + 2);
+    }
+
+    function contextRate(memory, kind, context) {
+      var map = memory && isObject(memory.contexts) && isObject(memory.contexts[kind]) ? memory.contexts[kind] : null;
+      var stat = map ? map[contextOf({ context: context })] : null;
+      var wins = stat ? toCount(stat.wins) : 0;
+      var losses = stat ? toCount(stat.losses) : 0;
+      return (wins + 1) / (wins + losses + 2);
+    }
+
+    function recentRate(memory, kind) {
+      var stats = memory && isObject(memory.stats) ? memory.stats : {};
+      var stat = stats[kind];
+      if (!stat) return 0.5;
+      if (Number.isFinite(Number(stat.ema))) return clamp01(Number(stat.ema));
+      var wins = toCount(stat.wins);
+      var losses = toCount(stat.losses);
+      if (wins + losses > 0) return (wins + 1) / (wins + losses + 2);
+      return 0.5;
+    }
+
+    function effectiveRate(memory, kind, context) {
+      var kindRate = rate(memory, kind);
+      var ctxRate = contextRate(memory, kind, context);
+      var baseRate = (1 - CONTEXT_WEIGHT) * kindRate + CONTEXT_WEIGHT * ctxRate;
+      var recent = recentRate(memory, kind);
+      return round4((1 - RECENCY_WEIGHT) * baseRate + RECENCY_WEIGHT * recent);
+    }
+
+    function confidence(memory, kind) {
+      var stats = memory && isObject(memory.stats) ? memory.stats : {};
+      var stat = stats[kind];
+      var tries = stat ? toCount(stat.tries) : 0;
+      return tries / (tries + CONFIDENCE_PRIOR);
     }
 
     function hitRate(memory) {
@@ -658,25 +836,44 @@
       return tries > 0 ? wins / tries : 0;
     }
 
-    function isBlocked(memory, candidate) {
+    function isBlocked(memory, candidate, now) {
       if (!candidate) return false;
       var kind = String(candidate.kind || '');
       var context = contextOf(candidate);
       var list = memory && Array.isArray(memory.blocked) ? memory.blocked : [];
-      return list.some(function (entry) {
-        return entry && entry.kind === kind && contextOf(entry) === context && toCount(entry.failures) >= BLOCK_AFTER_FAILURES;
-      });
+      var entry = findBlocked(list, kind, context);
+      if (!entry || toCount(entry.failures) < BLOCK_AFTER_FAILURES) return false;
+      if (now === undefined || now === null) return true;
+      var nowMs = parseTime(now);
+      var retryMs = parseTime(entry.retry_after);
+      if (Number.isFinite(nowMs) && Number.isFinite(retryMs) && nowMs >= retryMs) return false;
+      return true;
     }
 
-    function consecutiveFailures(history, kind, context) {
-      var count = 0;
-      for (var i = history.length - 1; i >= 0; i -= 1) {
-        var item = history[i];
-        if (!item || item.kind !== kind || contextOf(item) !== context) continue;
-        if (item.ok) break;
-        count += 1;
-      }
-      return count;
+    function isCooledDown(memory, candidate, now) {
+      if (!candidate) return false;
+      var kind = String(candidate.kind || '');
+      var context = contextOf(candidate);
+      var list = memory && Array.isArray(memory.blocked) ? memory.blocked : [];
+      var entry = findBlocked(list, kind, context);
+      if (!entry || toCount(entry.failures) < BLOCK_AFTER_FAILURES) return false;
+      var nowMs = parseTime(now);
+      var retryMs = parseTime(entry.retry_after);
+      return Number.isFinite(nowMs) && Number.isFinite(retryMs) && nowMs >= retryMs;
+    }
+
+
+    function summarizeStat(stat, kindRateValue, kindRecentValue, kindConfidenceValue) {
+      return {
+        wins: stat.wins,
+        losses: stat.losses,
+        tries: stat.tries,
+        rate: round4(kindRateValue),
+        recent: round4(kindRecentValue),
+        confidence: round4(kindConfidenceValue),
+        streak: toCount(stat.streak),
+        last: stat.last || null,
+      };
     }
 
     function summarizeMemory(memory) {
@@ -691,13 +888,22 @@
           var stat = mem.stats[kind];
           wins += stat.wins;
           tries += stat.tries;
-          perKind[kind] = {
-            wins: stat.wins,
-            losses: stat.losses,
-            tries: stat.tries,
-            rate: round4(rate(mem, kind)),
-            last: stat.last || null,
-          };
+          var entry = summarizeStat(stat, rate(mem, kind), recentRate(mem, kind), confidence(mem, kind));
+          var contexts = {};
+          var map = isObject(mem.contexts) && isObject(mem.contexts[kind]) ? mem.contexts[kind] : {};
+          Object.keys(map)
+            .sort()
+            .forEach(function (context) {
+              var cstat = map[context];
+              contexts[context] = summarizeStat(
+                cstat,
+                (cstat.wins + 1) / (cstat.wins + cstat.losses + 2),
+                cstat.ema,
+                cstat.tries / (cstat.tries + CONFIDENCE_PRIOR)
+              );
+            });
+          entry.contexts = contexts;
+          perKind[kind] = entry;
         });
 
       var blocked = mem.blocked
@@ -705,7 +911,13 @@
           return toCount(entry.failures) >= BLOCK_AFTER_FAILURES;
         })
         .map(function (entry) {
-          return { kind: entry.kind, context: entry.context, failures: entry.failures, since: entry.since || null };
+          return {
+            kind: entry.kind,
+            context: entry.context,
+            failures: entry.failures,
+            since: entry.since || null,
+            retry_after: entry.retry_after || null,
+          };
         });
 
       return {
@@ -715,6 +927,8 @@
         per_kind: perKind,
         blocked: blocked,
         blocked_count: blocked.length,
+        cycles: toCount(mem.cycles),
+        last_observation: mem.last_observation || null,
         last: mem.history.length ? mem.history[mem.history.length - 1] : null,
       };
     }
@@ -748,14 +962,20 @@
       return round4(b * (0.25 + 0.75 * r));
     }
 
-    function rankCandidates(candidates, memory) {
+    function rankCandidates(candidates, memory, options) {
       var mem = normalizeMemory(memory);
+      var opts = options || {};
+      var now = opts.now !== undefined && opts.now !== null ? opts.now : null;
       var list = (Array.isArray(candidates) ? candidates : [])
         .filter(Boolean)
         .map(function (item) {
           var kind = String(item.kind || '');
           var context = contextOf(item);
           var base = clamp01(item.base);
+          var learned = effectiveRate(mem, kind, context);
+          var retry = isCooledDown(mem, { kind: kind, context: context }, now);
+          var score = scoreCandidate(base, learned);
+          if (retry) score = round4(score * EXPLORE_PENALTY);
           return {
             id: String(item.id || kind + ':' + context),
             kind: kind,
@@ -763,7 +983,10 @@
             title: String(item.title || kind || 'action'),
             reason: String(item.reason || ''),
             base: round4(base),
-            score: scoreCandidate(base, rate(mem, kind)),
+            score: score,
+            learned_rate: round4(learned),
+            confidence: round4(confidence(mem, kind)),
+            retry: retry,
             expected: String(item.expected || ''),
           };
         });
@@ -786,13 +1009,27 @@
       var context = contextOf(candidate);
       var ok = Boolean(result && result.ok);
       var detail = String((result && result.detail) || '').slice(0, 500);
+      var outcome = ok ? 1 : 0;
 
-      var stat = mem.stats[kind] || { wins: 0, losses: 0, tries: 0, last: null };
+      var stat = mem.stats[kind] || normalizeStat(null);
       stat.tries += 1;
       if (ok) stat.wins += 1;
       else stat.losses += 1;
       stat.last = ts;
+      stat.ema = round4(stat.ema + RECENCY_ALPHA * (outcome - stat.ema));
+      stat.streak = ok ? 0 : stat.streak + 1;
       mem.stats[kind] = stat;
+
+      if (!isObject(mem.contexts)) mem.contexts = {};
+      if (!isObject(mem.contexts[kind])) mem.contexts[kind] = {};
+      var ctxStat = isObject(mem.contexts[kind][context]) ? mem.contexts[kind][context] : normalizeStat(null);
+      ctxStat.tries += 1;
+      if (ok) ctxStat.wins += 1;
+      else ctxStat.losses += 1;
+      ctxStat.last = ts;
+      ctxStat.ema = round4(ctxStat.ema + RECENCY_ALPHA * (outcome - ctxStat.ema));
+      ctxStat.streak = ok ? 0 : ctxStat.streak + 1;
+      mem.contexts[kind][context] = ctxStat;
 
       mem.history.push({
         ts: ts,
@@ -810,18 +1047,80 @@
       if (ok) {
         if (existing) mem.blocked.splice(mem.blocked.indexOf(existing), 1);
       } else {
-        var streak = consecutiveFailures(mem.history, kind, context);
         var previous = existing ? toCount(existing.failures) : 0;
-        var failures = Math.max(streak, previous + 1);
+        var failures = Math.max(ctxStat.streak, previous + 1, 1);
         if (failures >= BLOCK_AFTER_FAILURES) {
+          var since = existing && existing.since ? existing.since : ts;
+          var retryAfter = retryAfterIso(ts, failures);
           if (existing) {
             existing.failures = failures;
+            existing.since = since;
+            existing.retry_after = retryAfter;
           } else {
-            mem.blocked.push({ kind: kind, context: context, failures: failures, since: ts });
+            mem.blocked.push({
+              kind: kind,
+              context: context,
+              failures: failures,
+              since: since,
+              retry_after: retryAfter,
+            });
           }
         }
       }
 
+      return mem;
+    }
+
+    function recordCycle(memory, observation, ts, chosen, result) {
+      var mem = normalizeMemory(memory);
+      var obs = observation || {};
+      var checks = Array.isArray(obs.checks) ? obs.checks : [];
+      var failed = checks
+        .filter(function (check) {
+          return check && !check.ok;
+        })
+        .map(function (check) {
+          return String(check.name || 'check');
+        });
+      var tests = obs.tests || {};
+      mem.cycles = toCount(mem.cycles) + 1;
+      mem.last_observation = {
+        ts: ts,
+        version: String(obs.version || ''),
+        checks_ok: checks.filter(function (check) {
+          return check && check.ok;
+        }).length,
+        checks_total: checks.length,
+        failed: failed.slice(0, 10),
+        tests: {
+          passed: toCount(tests.passed),
+          total: toCount(tests.total),
+          failed: toCount(tests.failed),
+        },
+        action: chosen ? String(chosen.kind || '') : null,
+        ok: result ? Boolean(result.ok) : null,
+      };
+      return mem;
+    }
+
+    function recordTests(memory, tests) {
+      if (!tests || typeof tests.fingerprint !== 'string' || !tests.fingerprint) return memory;
+      var mem = normalizeMemory(memory);
+      mem.last_tests = {
+        fingerprint: tests.fingerprint,
+        result: {
+          total: toCount(tests.total),
+          passed: toCount(tests.passed),
+          failed: toCount(tests.failed),
+          skipped: toCount(tests.skipped),
+          command: typeof tests.command === 'string' ? tests.command : 'node --test',
+          failed_names: Array.isArray(tests.failed_names)
+            ? tests.failed_names.filter(function (item) {
+                return typeof item === 'string' && item;
+              }).slice(0, 5)
+            : [],
+        },
+      };
       return mem;
     }
 
@@ -884,7 +1183,7 @@
       }
 
       function decide(observation) {
-        return rankCandidates(candidatesFrom(observation), loadMemory());
+        return rankCandidates(candidatesFrom(observation), loadMemory(), { now: nowIso(now()) });
       }
 
       function act(candidate, actOptions) {
@@ -918,27 +1217,36 @@
       function runCycle(cycleOptions) {
         var opts = cycleOptions || {};
         var dryRun = Boolean(opts.dryRun);
+        var ts = nowIso(now());
         var observation = observe();
         var memory = loadMemory();
-        var ranked = rankCandidates(candidatesFrom(observation), memory);
+        var ranked = rankCandidates(candidatesFrom(observation), memory, { now: ts });
         var runnable = [];
         var skipped = [];
 
         ranked.forEach(function (candidate) {
-          if (isBlocked(memory, candidate)) skipped.push(candidate);
+          if (isBlocked(memory, candidate, ts)) skipped.push(candidate);
           else runnable.push(candidate);
         });
 
         var chosen = runnable.length ? runnable[0] : null;
+        var explored = Boolean(chosen && ranked.length && ranked[0].id !== chosen.id);
         var result = null;
 
         if (dryRun) {
           result = null;
-        } else if (chosen) {
-          result = act(chosen, opts);
-          memory = learnMemory(memory, chosen, result, now());
-          saveMemory(memory);
         } else {
+          if (chosen) {
+            var actOptions = {};
+            Object.keys(opts).forEach(function (key) {
+              actOptions[key] = opts[key];
+            });
+            actOptions.observation = observation;
+            result = act(chosen, actOptions);
+            memory = learnMemory(memory, chosen, result, ts);
+          }
+          memory = recordCycle(memory, observation, ts, chosen, result);
+          memory = recordTests(memory, observation && observation.tests);
           saveMemory(memory);
         }
 
@@ -947,6 +1255,7 @@
           candidates: runnable,
           skipped_blocked: skipped,
           chosen: chosen,
+          explored: explored,
           result: result,
           memory: summarizeMemory(memory),
           report_line: formatReportLine(chosen ? chosen.title : 'nothing to do', memory),
@@ -1355,12 +1664,22 @@
       MEMORY_VERSION: MEMORY_VERSION,
       HISTORY_LIMIT: HISTORY_LIMIT,
       BLOCK_AFTER_FAILURES: BLOCK_AFTER_FAILURES,
+      COOLDOWN_MS: COOLDOWN_MS,
+      COOLDOWN_MAX_MS: COOLDOWN_MAX_MS,
+      RECENCY_ALPHA: RECENCY_ALPHA,
+      CONFIDENCE_PRIOR: CONFIDENCE_PRIOR,
       BROWSER_KEYS: BROWSER_KEYS,
       createMemory: createMemory,
       normalizeMemory: normalizeMemory,
       rate: rate,
+      contextRate: contextRate,
+      recentRate: recentRate,
+      effectiveRate: effectiveRate,
+      confidence: confidence,
       hitRate: hitRate,
       isBlocked: isBlocked,
+      isCooledDown: isCooledDown,
+      cooldownMs: cooldownMs,
       summarizeMemory: summarizeMemory,
       formatReportLine: formatReportLine,
       scoreCandidate: scoreCandidate,

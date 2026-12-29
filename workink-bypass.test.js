@@ -691,7 +691,22 @@ test('embedded agent core matches src/agent.js', () => {
 
 test('userscript exports the shared agent contract', () => {
   assert.ok(AGENT_CORE, 'embedded agent core is missing');
-  for (const name of ['createAgent', 'createBrowserAgent', 'learn', 'rate', 'hitRate', 'summarizeMemory', 'formatReportLine']) {
+  for (const name of [
+    'createAgent',
+    'createBrowserAgent',
+    'learn',
+    'rate',
+    'contextRate',
+    'recentRate',
+    'effectiveRate',
+    'confidence',
+    'hitRate',
+    'isBlocked',
+    'isCooledDown',
+    'cooldownMs',
+    'summarizeMemory',
+    'formatReportLine',
+  ]) {
     assert.equal(typeof AGENT_CORE[name], 'function', 'missing AGENT_CORE.' + name);
   }
   const agent = AGENT_CORE.createAgent({
@@ -707,6 +722,10 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.MEMORY_VERSION, 1);
   assert.equal(AGENT_CORE.HISTORY_LIMIT, 200);
   assert.equal(AGENT_CORE.BLOCK_AFTER_FAILURES, 2);
+  assert.equal(AGENT_CORE.COOLDOWN_MS, 30 * 60 * 1000);
+  assert.equal(AGENT_CORE.COOLDOWN_MAX_MS, 24 * 60 * 60 * 1000);
+  assert.equal(AGENT_CORE.RECENCY_ALPHA, 0.35);
+  assert.equal(AGENT_CORE.CONFIDENCE_PRIOR, 4);
 });
 
 test('settings panel has the light repo agent line', () => {
@@ -747,11 +766,13 @@ test('agent rate rises after wins and the chosen candidate changes', () => {
   memory = core.learn(memory, docs, { ok: false, detail: 'missing key' }, '2026-12-29T20:00:04Z');
   assert.equal(core.rate(memory, 'refresh_checksums'), 0.8);
   assert.equal(Math.round(core.rate(memory, 'fix_docs') * 10000) / 10000, 0.3333);
+  assert.ok(core.recentRate(memory, 'refresh_checksums') > core.rate(memory, 'refresh_checksums'));
+  assert.ok(core.recentRate(memory, 'fix_docs') < core.rate(memory, 'fix_docs'));
 
   const second = core.rankCandidates([docs, sums], memory);
   assert.equal(second[0].kind, 'refresh_checksums');
   assert.ok(second[0].score > first[1].score);
-  assert.equal(second[0].score, 0.6375);
+  assert.equal(second[0].score, 0.6516);
 });
 
 test('agent blocks an action after two failures for the same context and skips it', () => {
@@ -910,12 +931,247 @@ test('normalizeMemory repairs odd data and keeps the schema', () => {
     history: [{ ts: 't', kind: 'fix_docs', context: 'docs', score: 0.5, ok: false, detail: 'd' }, null, { kind: '' }],
   });
   assert.equal(memory.version, 1);
-  assert.deepEqual(memory.stats.fix_docs, { wins: 2, losses: 1, tries: 3, last: '2026-12-29T20:00:00Z' });
-  assert.deepEqual(memory.stats.bad, { wins: 0, losses: 0, tries: 0, last: null });
+  assert.deepEqual(memory.stats.fix_docs, {
+    wins: 2,
+    losses: 1,
+    tries: 3,
+    last: '2026-12-29T20:00:00Z',
+    ema: 0.6,
+    streak: 0,
+  });
+  assert.deepEqual(memory.stats.bad, { wins: 0, losses: 0, tries: 0, last: null, ema: 0.5, streak: 0 });
   assert.equal(memory.blocked.length, 2);
   assert.equal(memory.blocked[0].failures, 2);
+  assert.equal('retry_after' in memory.blocked[0], true);
   assert.equal(memory.history.length, 1);
   assert.equal(memory.history[0].kind, 'fix_docs');
+  assert.equal(memory.contexts.fix_docs.docs.tries, 1);
+  assert.equal(memory.contexts.fix_docs.docs.losses, 1);
+});
+
+test('agent context-aware rate prefers the proven context', () => {
+  let memory = core.createMemory();
+  const good = fakeCandidate('fix_docs', 0.8, 'docs');
+  const bad = fakeCandidate('fix_docs', 0.8, 'other');
+  for (let i = 0; i < 3; i += 1) {
+    memory = core.learn(memory, good, { ok: true }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  assert.equal(core.rate(memory, 'fix_docs'), 0.8);
+  assert.equal(Math.round(core.contextRate(memory, 'fix_docs', 'docs') * 10000) / 10000, 0.8);
+  assert.equal(core.contextRate(memory, 'fix_docs', 'other'), 0.5);
+  const ranked = core.rankCandidates([bad, good], memory);
+  assert.equal(ranked[0].context, 'docs');
+  assert.ok(ranked[0].learned_rate > ranked[1].learned_rate);
+  assert.ok(ranked[0].score > ranked[1].score);
+});
+
+test('agent recency rate reacts faster than the Laplace rate', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.9, 'version');
+  for (let i = 0; i < 4; i += 1) {
+    memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  const recentBefore = core.recentRate(memory, 'sync_version');
+  const laplaceBefore = core.rate(memory, 'sync_version');
+  assert.ok(recentBefore > laplaceBefore);
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:05Z');
+  const recentAfter = core.recentRate(memory, 'sync_version');
+  const laplaceAfter = core.rate(memory, 'sync_version');
+  assert.ok(recentAfter < recentBefore);
+  assert.ok(laplaceAfter < laplaceBefore);
+  assert.ok(recentBefore - recentAfter > laplaceBefore - laplaceAfter, 'recent rate drops faster');
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:06Z');
+  assert.ok(core.recentRate(memory, 'sync_version') > recentAfter, 'recent rate recovers faster');
+});
+
+test('agent failure streak counter resets on success', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('refresh_checksums', 0.8, 'SHA256SUMS.txt');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:00Z');
+  assert.equal(memory.stats.refresh_checksums.streak, 1);
+  assert.equal(memory.contexts.refresh_checksums['SHA256SUMS.txt'].streak, 1);
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:01Z');
+  assert.equal(memory.stats.refresh_checksums.streak, 2);
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:00:02Z'), true);
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:03Z');
+  assert.equal(memory.stats.refresh_checksums.streak, 0);
+  assert.equal(memory.contexts.refresh_checksums['SHA256SUMS.txt'].streak, 0);
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:00:04Z'), false);
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:05Z');
+  assert.equal(memory.stats.refresh_checksums.streak, 1);
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:00:06Z'), false);
+});
+
+test('agent cooldown blocks a failed action, then allows one retry with a longer cooldown', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('fix_docs', 0.9, 'docs');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:01Z');
+  assert.equal(memory.blocked.length, 1);
+  assert.equal(memory.blocked[0].failures, 2);
+  assert.equal(memory.blocked[0].retry_after, '2026-12-29T20:30:01.000Z');
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:10:00Z'), true);
+  assert.equal(core.isCooledDown(memory, candidate, '2026-12-29T20:10:00Z'), false);
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:30:01Z'), false);
+  assert.equal(core.isCooledDown(memory, candidate, '2026-12-29T20:30:01Z'), true);
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:30:02Z');
+  assert.equal(memory.blocked[0].failures, 3);
+  assert.equal(memory.blocked[0].retry_after, '2026-12-29T21:30:02.000Z');
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T21:00:00Z'), true);
+  assert.equal(core.isBlocked(memory, candidate, '2026-12-29T21:30:02Z'), false);
+  assert.equal(core.cooldownMs(2), 30 * 60 * 1000);
+  assert.equal(core.cooldownMs(3), 60 * 60 * 1000);
+  assert.equal(core.cooldownMs(20), 24 * 60 * 60 * 1000);
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T21:30:03Z');
+  assert.equal(memory.blocked.length, 0);
+});
+
+test('agent explores a lower-ranked action when the top one is blocked', () => {
+  let memory = core.createMemory();
+  const top = fakeCandidate('fix_docs', 0.9, 'docs');
+  const low = fakeCandidate('write_round_notes', 0.5, 'docs/research/round-1.4.0.md');
+  memory = core.learn(memory, top, { ok: false }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, top, { ok: false }, '2026-12-29T20:00:01Z');
+  const acted = [];
+  const agent = core.createAgent({
+    observe: () => ({ checks: [] }),
+    rules: () => [top, low],
+    actions: {
+      fix_docs: () => {
+        acted.push('fix_docs');
+        return { ok: true, changed: [], detail: 'x' };
+      },
+      write_round_notes: () => {
+        acted.push('write_round_notes');
+        return { ok: true, changed: ['notes'], detail: 'wrote notes' };
+      },
+    },
+    loadMemory: () => memory,
+    saveMemory: (next) => {
+      memory = next;
+    },
+    now: () => '2026-12-29T20:00:02Z',
+  });
+  const report = agent.run_cycle();
+  assert.deepEqual(acted, ['write_round_notes']);
+  assert.equal(report.explored, true);
+  assert.equal(report.chosen.kind, 'write_round_notes');
+  assert.equal(report.skipped_blocked.length, 1);
+  assert.equal(report.skipped_blocked[0].kind, 'fix_docs');
+  assert.equal(report.report_line, 'agent: Fix write_round_notes · hit rate 33% (1/3) · 1 blocked');
+});
+
+test('agent prefers a healthy action over a cooled-down retry and retries when alone', () => {
+  let memory = core.createMemory();
+  const old = fakeCandidate('fix_docs', 0.9, 'docs');
+  const fresh = fakeCandidate('refresh_checksums', 0.6, 'SHA256SUMS.txt');
+  memory = core.learn(memory, old, { ok: false }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, old, { ok: false }, '2026-12-29T20:00:01Z');
+  const later = '2026-12-29T20:30:01Z';
+  const ranked = core.rankCandidates([old, fresh], memory, { now: later });
+  assert.equal(ranked.find((item) => item.kind === 'fix_docs').retry, true);
+  assert.equal(ranked[0].kind, 'refresh_checksums');
+  const rankedAlone = core.rankCandidates([old], memory, { now: later });
+  assert.equal(rankedAlone.length, 1);
+  assert.equal(rankedAlone[0].retry, true);
+  assert.ok(rankedAlone[0].score < core.scoreCandidate(0.9, rankedAlone[0].learned_rate));
+});
+
+test('agent status shows per-kind confidence, recent rate, streak and contexts', () => {
+  let memory = core.createMemory();
+  const sync = fakeCandidate('sync_version', 0.95, 'version');
+  const docs = fakeCandidate('fix_docs', 0.8, 'docs');
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:01Z');
+  memory = core.learn(memory, docs, { ok: false }, '2026-12-29T20:00:02Z');
+  const summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.sync_version.confidence, 0.3333);
+  assert.equal(summary.per_kind.fix_docs.confidence, 0.2);
+  assert.equal(summary.per_kind.sync_version.streak, 0);
+  assert.equal(summary.per_kind.fix_docs.streak, 1);
+  assert.ok(summary.per_kind.sync_version.recent > summary.per_kind.sync_version.rate);
+  assert.ok(summary.per_kind.fix_docs.recent < summary.per_kind.fix_docs.rate);
+  assert.equal(summary.per_kind.sync_version.contexts.version.wins, 2);
+  assert.equal(summary.per_kind.fix_docs.contexts.docs.losses, 1);
+});
+
+test('agent records every cycle in memory and dry run keeps it untouched', () => {
+  let memory = core.createMemory();
+  let saves = 0;
+  const agent = core.createAgent({
+    observe: () => ({
+      version: '1.4.0',
+      checks: [
+        { name: 'a', ok: true, detail: '' },
+        { name: 'b', ok: false, detail: 'bad' },
+      ],
+      tests: { total: 5, passed: 5, failed: 0, skipped: 0, command: 'node --test' },
+    }),
+    rules: () => [],
+    actions: {},
+    loadMemory: () => memory,
+    saveMemory: (next) => {
+      saves += 1;
+      memory = next;
+    },
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const dry = agent.run_cycle({ dryRun: true });
+  assert.equal(dry.chosen, null);
+  assert.equal(saves, 0);
+  assert.equal(memory.cycles, undefined);
+  const real = agent.run_cycle();
+  assert.equal(saves, 1);
+  assert.equal(real.memory.cycles, 1);
+  assert.equal(memory.cycles, 1);
+  assert.equal(memory.last_observation.checks_ok, 1);
+  assert.equal(memory.last_observation.checks_total, 2);
+  assert.deepEqual(memory.last_observation.failed, ['b']);
+  assert.equal(memory.last_observation.action, null);
+  assert.equal(memory.last_observation.ok, null);
+  assert.equal(memory.last_observation.tests.passed, 5);
+  assert.equal(real.report_line, 'agent: nothing to do · hit rate 0% (0/0) · 0 blocked');
+});
+
+test('normalizeMemory keeps new learning fields and rebuilds contexts from history', () => {
+  const old = core.normalizeMemory({
+    version: 1,
+    stats: { fix_docs: { wins: 1, losses: 1, tries: 2, last: 't1' } },
+    blocked: [{ kind: 'fix_docs', context: 'docs', failures: 2, since: '2026-12-29T20:00:00Z' }],
+    history: [
+      { ts: 't1', kind: 'fix_docs', context: 'docs', ok: true, detail: 'a' },
+      { ts: 't2', kind: 'fix_docs', context: 'docs', ok: false, detail: 'b' },
+      { ts: 't3', kind: 'fix_docs', context: 'other', ok: false, detail: 'c' },
+    ],
+  });
+  assert.equal(old.stats.fix_docs.ema, 0.5);
+  assert.equal(old.contexts.fix_docs.docs.wins, 1);
+  assert.equal(old.contexts.fix_docs.docs.losses, 1);
+  assert.equal(old.contexts.fix_docs.other.losses, 1);
+  assert.equal(old.blocked[0].retry_after, '2026-12-29T20:30:00.000Z');
+  const kept = core.normalizeMemory({
+    version: 1,
+    stats: {},
+    blocked: [],
+    history: [],
+    contexts: { a: { b: { wins: 1, losses: 0, tries: 1, ema: 0.7, streak: 0 } } },
+    cycles: 3,
+    last_observation: {
+      ts: 't',
+      version: '1.4.0',
+      checks_ok: 14,
+      checks_total: 14,
+      failed: [],
+      tests: { passed: 2, total: 2, failed: 0 },
+      action: 'x',
+      ok: true,
+    },
+    last_tests: { fingerprint: 'abc', result: { total: 2, passed: 2, failed: 0, skipped: 0, command: 'node --test' } },
+  });
+  assert.equal(kept.cycles, 3);
+  assert.equal(kept.last_observation.checks_ok, 14);
+  assert.equal(kept.last_tests.fingerprint, 'abc');
+  assert.equal(kept.contexts.a.b.wins, 1);
 });
 
 test('browser agent fixes a broken config and learns from it', () => {
@@ -1106,16 +1362,43 @@ test('real CLI dry run changes nothing and the real run fixes a version mismatch
     assert.equal(second.result.ok, true);
     assert.equal(second.memory.wins, 2);
     assert.equal(second.memory.tries, 2);
+    assert.equal(second.observation.tests.cached, false);
 
     const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(third.chosen, null);
-    assert.equal(third.report_line, 'agent: nothing to do · hit rate 100% (2/2) · 0 blocked');
+    assert.equal(third.chosen.kind, 'write_round_notes');
+    assert.equal(third.result.ok, true);
+    assert.equal(third.memory.wins, 3);
+    assert.equal(third.memory.tries, 3);
+    assert.equal(third.observation.tests.cached, false);
+    assert.equal(third.report_line, 'agent: Write round notes for 1.3.1 · hit rate 100% (3/3) · 0 blocked');
+    const note = fs.readFileSync(path.join(dir, 'docs', 'research', 'round-1.3.1.md'), 'utf8');
+    assert.match(note, /^# Round 1\.3\.1 — /m);
+    assert.match(note, /^## Changes$/m);
+    assert.match(note, /^## Agent$/m);
+
+    const fourth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fourth.chosen, null);
+    assert.equal(fourth.observation.tests.cached, true);
+    assert.equal(fourth.report_line, 'agent: nothing to do · hit rate 100% (3/3) · 0 blocked');
+    assert.equal(fourth.memory.cycles, 4);
+    assert.equal(fourth.memory.last_observation.action, null);
+
+    const memoryOnDisk = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8'));
+    assert.equal(memoryOnDisk.cycles, 4);
+    assert.equal(memoryOnDisk.contexts.sync_version.version.wins, 1);
+    assert.equal(memoryOnDisk.stats.write_round_notes.streak, 0);
+    assert.equal(typeof memoryOnDisk.last_tests.fingerprint, 'string');
+    assert.equal(memoryOnDisk.last_observation.checks_total > 0, true);
 
     const status = JSON.parse(runCli(dir, ['status', '--json']).stdout);
-    assert.equal(status.wins, 2);
-    assert.equal(status.tries, 2);
+    assert.equal(status.wins, 3);
+    assert.equal(status.tries, 3);
+    assert.equal(status.cycles, 4);
     assert.equal(status.per_kind.sync_version.wins, 1);
     assert.equal(status.per_kind.refresh_checksums.wins, 1);
+    assert.equal(status.per_kind.write_round_notes.wins, 1);
+    assert.equal(status.per_kind.write_round_notes.confidence, 0.2);
+    assert.equal(status.per_kind.sync_version.contexts.version.wins, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1143,10 +1426,21 @@ test('real CLI blocks an action after two failures and skips it', () => {
     assert.equal(second.memory.blocked[0].failures, 2);
 
     const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(third.chosen, null);
+    assert.equal(third.chosen.kind, 'write_round_notes');
+    assert.equal(third.explored, true);
+    assert.equal(third.result.ok, true);
     assert.equal(third.skipped_blocked.length, 1);
     assert.equal(third.skipped_blocked[0].kind, 'fix_docs');
-    assert.equal(third.report_line, 'agent: nothing to do · hit rate 0% (0/2) · 1 blocked');
+    assert.equal(third.memory.blocked_count, 1);
+    assert.equal(third.memory.wins, 1);
+    assert.equal(third.memory.tries, 3);
+    assert.equal(third.report_line, 'agent: Write round notes for ' + pkg.version + ' · hit rate 33% (1/3) · 1 blocked');
+
+    const fourth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fourth.chosen, null);
+    assert.equal(fourth.skipped_blocked.length, 1);
+    assert.equal(fourth.skipped_blocked[0].kind, 'fix_docs');
+    assert.equal(fourth.report_line, 'agent: nothing to do · hit rate 33% (1/3) · 1 blocked');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1168,6 +1462,82 @@ test('real CLI reset-memory archives the old memory and starts fresh', () => {
     assert.ok(files.some((name) => name.startsWith('memory.archive-')));
     const fresh = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8'));
     assert.deepEqual(fresh, { version: 1, stats: {}, blocked: [], history: [] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI fixes a broken userscript header and then stays clean', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const scriptPath = path.join(dir, 'workink-bypass.user.js');
+    const original = fs.readFileSync(scriptPath, 'utf8');
+    const broken = original
+      .replace(/^\/\/ @updateURL\s+.*\r?\n/m, '')
+      .replace(/^\/\/ @match\s+\*:\/\/workink\.me\/\*\r?\n/m, '');
+    assert.notEqual(broken, original);
+    fs.writeFileSync(scriptPath, broken);
+
+    const dry = runCli(dir, ['run', '--dry-run', '--json']);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryReport = JSON.parse(dry.stdout);
+    assert.equal(dryReport.chosen.kind, 'fix_userscript_header');
+    assert.equal(dryReport.result, null);
+    assert.equal(fs.readFileSync(scriptPath, 'utf8'), broken);
+
+    const real = runCli(dir, ['run', '--json']);
+    assert.equal(real.status, 0, real.stderr);
+    const report = JSON.parse(real.stdout);
+    assert.equal(report.chosen.kind, 'fix_userscript_header');
+    assert.equal(report.result.ok, true);
+    assert.equal(report.result.changed.includes('workink-bypass.user.js'), true);
+    const headerCheck = report.observation.checks.find((check) => check.name === 'userscript_header');
+    assert.equal(headerCheck.ok, false);
+    assert.match(headerCheck.detail, /missing @updateURL/);
+    assert.match(headerCheck.detail, /missing @match \*:\/\/workink\.me\/\*/);
+
+    const fixed = fs.readFileSync(scriptPath, 'utf8');
+    assert.match(
+      fixed,
+      /^\/\/ @updateURL\s+https:\/\/raw\.githubusercontent\.com\/ezurinho\/workink-bypass\/main\/workink-bypass\.user\.js$/m
+    );
+    assert.match(fixed, /^\/\/ @match\s+\*:\/\/workink\.me\/\*$/m);
+
+    const next = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.notEqual(next.chosen && next.chosen.kind, 'fix_userscript_header');
+    assert.equal(next.skipped_blocked.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI writes round notes and leaves a broken note for a human', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const notePath = path.join(dir, 'docs', 'research', 'round-' + pkg.version + '.md');
+    assert.equal(fs.existsSync(notePath), false);
+
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'write_round_notes');
+    assert.equal(first.result.ok, true);
+    assert.equal(first.result.changed.includes('docs/research/round-' + pkg.version + '.md'), true);
+    const text = fs.readFileSync(notePath, 'utf8');
+    assert.match(text, new RegExp('^# Round ' + pkg.version.replace(/\./g, '\\.') + ' — ', 'm'));
+    assert.match(text, /^## Changes$/m);
+    assert.match(text, /^## Agent$/m);
+    assert.match(text, /agent: Write round notes · hit rate 0% \(0\/0\) · 0 blocked/);
+    assert.match(text, /- Tests: 1\/1 passed/);
+
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen, null);
+    assert.equal(second.memory.cycles, 2);
+
+    fs.writeFileSync(notePath, '# Round ' + pkg.version + '\n\nNo sections here.\n');
+    const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(third.chosen.kind, 'write_round_notes');
+    assert.equal(third.result.ok, false);
+    assert.match(third.result.detail, /edit it by hand/);
+    assert.equal(fs.readFileSync(notePath, 'utf8'), '# Round ' + pkg.version + '\n\nNo sections here.\n');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

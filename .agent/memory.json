@@ -5,13 +5,33 @@
       "wins": 1,
       "losses": 0,
       "tries": 1,
-      "last": "2026-12-29T20:11:26.565Z"
+      "last": "2026-12-29T20:11:26.565Z",
+      "ema": 0.6667,
+      "streak": 0
     },
     "rebuild_userscript": {
       "wins": 1,
       "losses": 0,
       "tries": 1,
-      "last": "2026-12-29T20:11:41.504Z"
+      "last": "2026-12-29T20:11:41.504Z",
+      "ema": 0.6667,
+      "streak": 0
+    },
+    "refresh_checksums": {
+      "wins": 1,
+      "losses": 0,
+      "tries": 1,
+      "last": "2026-12-29T22:09:05.732Z",
+      "ema": 0.675,
+      "streak": 0
+    },
+    "write_round_notes": {
+      "wins": 1,
+      "losses": 0,
+      "tries": 1,
+      "last": "2026-12-29T22:09:30.391Z",
+      "ema": 0.675,
+      "streak": 0
     }
   },
   "blocked": [],
@@ -31,6 +51,90 @@
       "score": 0.5625,
       "ok": true,
       "detail": "rebuilt workink-bypass.user.js, SHA256SUMS.txt"
+    },
+    {
+      "ts": "2026-12-29T22:09:05.732Z",
+      "kind": "refresh_checksums",
+      "context": "SHA256SUMS.txt",
+      "score": 0.5,
+      "ok": true,
+      "detail": "refreshed SHA256SUMS.txt (f592c5711b85)"
+    },
+    {
+      "ts": "2026-12-29T22:09:30.391Z",
+      "kind": "write_round_notes",
+      "context": "docs/research/round-1.4.0.md",
+      "score": 0.2813,
+      "ok": true,
+      "detail": "wrote docs/research/round-1.4.0.md with 13 change note(s)"
     }
-  ]
+  ],
+  "contexts": {
+    "sync_version": {
+      "version": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-29T20:11:26.565Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    },
+    "rebuild_userscript": {
+      "workink-bypass.user.js": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-29T20:11:41.504Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    },
+    "refresh_checksums": {
+      "SHA256SUMS.txt": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-29T22:09:05.732Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    },
+    "write_round_notes": {
+      "docs/research/round-1.4.0.md": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-29T22:09:30.391Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    }
+  },
+  "cycles": 3,
+  "last_observation": {
+    "ts": "2026-12-29T22:09:42.279Z",
+    "version": "1.4.0",
+    "checks_ok": 14,
+    "checks_total": 14,
+    "failed": [],
+    "tests": {
+      "passed": 83,
+      "total": 83,
+      "failed": 0
+    },
+    "action": null,
+    "ok": null
+  },
+  "last_tests": {
+    "fingerprint": "74ad64005879c387b66996ed87589f055eedfec0c90d616386d15346721c5dd7",
+    "result": {
+      "total": 83,
+      "passed": 83,
+      "failed": 0,
+      "skipped": 0,
+      "command": "node --test (cached)",
+      "failed_names": []
+    }
+  }
 }
