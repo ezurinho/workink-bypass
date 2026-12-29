@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.1.0
+// @version      1.2.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
 // @match        *://*.work.ink/*
-// @match        https://workink.click/*
+// @match        *://workink.click/*
+// @match        *://*.workink.click/*
+// @match        *://workink.net/*
+// @match        *://*.workink.net/*
+// @match        *://workink.me/*
+// @match        *://*.workink.me/*
 // @match        *://*/direct/?*
 // @run-at       document-start
 // @grant        none
@@ -25,17 +30,29 @@
     skipSocials: true,          // auto-complete the "follow / join" steps
     skipMonetization: true,     // auto-complete the ad / task steps
     blockPopups: true,          // block workink.click and pass.work.ink tabs
+    blockDetections: true,      // block adblock, proxy, focus and bot checks
     hidePaywall: true,          // hide the work.ink paywall modal
     autoClick: true,            // click the final "Proceed to destination" button
     showBadge: true,            // show the status pill by default
     showStats: true,            // show the skipped step count in the badge
     socialDelay: 1200,          // ms between social steps
     monetizationDelay: 400,     // ms between monetization steps
-    destinationDelay: 20000,    // ms to wait before clicking "Proceed to destination"
+    destinationDelay: 20000,    // ms to wait after the destination arrives before the final click
     destinationRetries: 4,      // retries when the page is not ready or the final button is missing
     destinationRetryDelay: 800, // ms between destination retries
     debug: false,               // log WebSocket packets and steps to the console
   };
+
+  function parseBool(value, fallback) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    if (typeof value === 'string') {
+      const text = value.trim().toLowerCase();
+      if (text === '' || text === '0' || text === 'false' || text === 'off' || text === 'no') return false;
+      return true;
+    }
+    return fallback;
+  }
 
   function mergeConfig(defaults, overrides) {
     const base = defaults && typeof defaults === 'object' ? defaults : {};
@@ -53,9 +70,7 @@
       if (value === undefined || value === null) {
         out[key] = fallback;
       } else if (typeof fallback === 'boolean') {
-        out[key] = typeof value === 'string'
-          ? !(value === '' || value === '0' || value.toLowerCase() === 'false')
-          : Boolean(value);
+        out[key] = parseBool(value, fallback);
       } else if (typeof fallback === 'number') {
         const num = Number(value);
         out[key] = Number.isFinite(num) && num >= 0 ? num : fallback;
@@ -107,7 +122,11 @@
    *  Pure helpers (also used by workink-bypass.test.js)
    * ------------------------------------------------------------------ */
   function decodeBase64(text) {
-    let b64 = String(text || '').replace(/-/g, '+').replace(/_/g, '/');
+    let b64 = String(text || '')
+      .trim()
+      .replace(/ /g, '+')
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
     while (b64.length % 4) b64 += '=';
     return atob(b64);
   }
@@ -130,6 +149,214 @@
       log('duf decode failed', err);
     }
     return url;
+  }
+
+  const OUTGOING_WORKINK_KEY = '3ksx4i5MEPdnj3RaobgT8sAK948gaqgqerfijoeiojerf';
+
+  function decodeBase64UrlBytes(text) {
+    let b64 = String(text || '')
+      .trim()
+      .replace(/ /g, '+')
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  function decryptOutgoingToken(token) {
+    try {
+      const bytes = decodeBase64UrlBytes(token);
+      const key = OUTGOING_WORKINK_KEY;
+      const out = new Uint8Array(bytes.length);
+      for (let i = 0; i < bytes.length; i += 1) {
+        out[i] = bytes[i] ^ (key.charCodeAt(i % key.length) & 0xff);
+      }
+      let text = '';
+      for (let i = 0; i < out.length; i += 1) text += String.fromCharCode(out[i]);
+      let match = text.match(/https?:\/\/[^\s"'<>]+/i);
+      if (!match) {
+        try {
+          match = decodeURIComponent(text).match(/https?:\/\/[^\s"'<>]+/i);
+        } catch (err) {}
+      }
+      return match ? match[0] : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function decodeOutgoingWorkInkUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || ''));
+      if (!/(^|\.)outgoing\.work\.ink$/i.test(parsed.hostname)) return rawUrl;
+      let token = (parsed.searchParams.get('url') || '').trim();
+      if (!token) {
+        const last = parsed.pathname.split('/').filter(Boolean).pop() || '';
+        token = last.startsWith('url=') ? last.slice(4) : last;
+      }
+      try {
+        token = decodeURIComponent(token);
+      } catch (err) {}
+      if (!token) return rawUrl;
+      const decoded = decryptOutgoingToken(token);
+      return /^https?:\/\//i.test(decoded) ? decoded : rawUrl;
+    } catch (err) {
+      return rawUrl;
+    }
+  }
+
+  function resolveDestination(url, base) {
+    let current = String(url || '');
+    for (let i = 0; i < 3; i += 1) {
+      const next = decodeDuf(decodeOutgoingWorkInkUrl(current), base);
+      if (!next || next === current) break;
+      current = next;
+    }
+    return current;
+  }
+
+  function classifyHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!host) return 'direct';
+    if (host === 'pass.work.ink') return 'pass';
+    if (host === 'outgoing.work.ink') return 'direct';
+    if (host === 'workink.click' || host.endsWith('.workink.click')) return 'click';
+    if (
+      host === 'work.ink' ||
+      host.endsWith('.work.ink') ||
+      host === 'workink.net' ||
+      host.endsWith('.workink.net') ||
+      host === 'workink.me' ||
+      host.endsWith('.workink.me')
+    ) {
+      return 'link';
+    }
+    return 'direct';
+  }
+
+  const POPUP_ALLOW_HOSTS = ['ko-fi.com', 'greasyfork.org', 'github.com'];
+
+  function hostMatches(host, list) {
+    const value = String(host || '').toLowerCase();
+    return list.some((item) => value === item || value.endsWith('.' + item));
+  }
+
+  function isAdPopupHost(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    if (!host) return false;
+    if (host === 'pass.work.ink') return true;
+    if (host === 'workink.click' || host.endsWith('.workink.click')) return true;
+    if (host === 'spur.us' || host.endsWith('.spur.us')) return true;
+    if (host.includes('monocle')) return true;
+    return false;
+  }
+
+  function parseUrlSafe(url, base) {
+    try {
+      return new URL(String(url || ''), base || 'https://work.ink/');
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function shouldBlockPopupLink(href, options) {
+    const opts = options || {};
+    const raw = String(href || '').trim();
+    if (!raw || raw.startsWith('#')) return false;
+    const parsed = parseUrlSafe(raw, opts.base);
+    if (!parsed) return false;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (hostMatches(parsed.hostname, POPUP_ALLOW_HOSTS)) return false;
+    if (opts.destination && parsed.href === opts.destination) return false;
+    if (isAdPopupHost(parsed.hostname)) return true;
+    return opts.target === '_blank';
+  }
+
+  const BLOCKED_CLIENT_PACKETS = [
+    'c_adblocker_detected',
+    'c_monocle',
+    'c_env_check',
+    'c_focus_lost',
+    'c_bot_detected',
+  ];
+
+  function parsePacket(raw) {
+    try {
+      const msg = JSON.parse(raw);
+      return msg && typeof msg === 'object' ? msg : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function filterClientPacket(raw, enabled) {
+    if (enabled === false) return raw;
+    if (typeof raw !== 'string') return raw;
+    const msg = parsePacket(raw);
+    if (!msg || typeof msg.type !== 'string') return raw;
+    return BLOCKED_CLIENT_PACKETS.includes(msg.type) ? null : raw;
+  }
+
+  function sanitizeServerMessage(raw, enabled) {
+    if (enabled === false) return raw;
+    if (typeof raw !== 'string') return raw;
+    const msg = parsePacket(raw);
+    if (!msg || msg.type !== 's_link_info') return raw;
+    const payload = msg.payload;
+    if (!payload || typeof payload !== 'object') return raw;
+    if (payload.isAdblockEnabled) {
+      payload.isAdblockEnabled = false;
+      return JSON.stringify(msg);
+    }
+    return raw;
+  }
+
+  function buildTokenConfirm(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    const inner = payload.payload && typeof payload.payload === 'object' ? payload.payload : {};
+    const token = inner.token || payload.token;
+    if (!token) return null;
+    return {
+      type: payload.type || 'browserExtension',
+      token: token,
+    };
+  }
+
+  async function readFrameText(data) {
+    if (typeof data === 'string') return data;
+    if (!data) return '';
+    if (typeof data.text === 'function') return data.text();
+    if (typeof ArrayBuffer !== 'undefined') {
+      if (data instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(data));
+      if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
+    }
+    return String(data);
+  }
+
+  function getDestinationWaitMs(config) {
+    const value = Number(config && config.destinationDelay);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+
+  function computeRemainingWait(startedAt, now, delayMs) {
+    const start = Number(startedAt);
+    const end = Number(now);
+    const elapsed = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
+    const delay = Math.max(0, Number(delayMs) || 0);
+    return Math.max(0, delay - elapsed);
+  }
+
+  function formatCountdown(ms) {
+    const total = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+    if (total >= 60) {
+      const mins = Math.floor(total / 60);
+      const secs = total % 60;
+      return mins + 'm ' + String(secs).padStart(2, '0') + 's';
+    }
+    return total + 's';
   }
 
   function getDestinationUrl(payload) {
@@ -270,8 +497,14 @@
       MONETIZATION_TYPES,
       MONETIZATION_SEQUENCES,
       FALLBACK_MONETIZATION_SEQUENCE,
+      OUTGOING_WORKINK_KEY,
+      BLOCKED_CLIENT_PACKETS,
       mergeConfig,
+      parseBool,
       decodeDuf,
+      decodeOutgoingWorkInkUrl,
+      resolveDestination,
+      classifyHost,
       getDestinationUrl,
       hasTypeName,
       detectMonetizations,
@@ -279,6 +512,14 @@
       buildStepList,
       formatStats,
       resolveBadgeVisible,
+      shouldBlockPopupLink,
+      filterClientPacket,
+      sanitizeServerMessage,
+      buildTokenConfirm,
+      readFrameText,
+      getDestinationWaitMs,
+      computeRemainingWait,
+      formatCountdown,
     };
     return;
   }
@@ -287,9 +528,13 @@
    *  Page info
    * ------------------------------------------------------------------ */
   const HOST = location.hostname;
-  const IS_LINK_PAGE = HOST === 'work.ink';
-  const IS_PASS_PAGE = HOST === 'pass.work.ink';
-  const IS_CLICK_PAGE = HOST === 'workink.click';
+  const PAGE_KIND = classifyHost(HOST);
+  const IS_DIRECT_PATH =
+    (location.pathname === '/direct' || location.pathname.startsWith('/direct/')) &&
+    resolveDestination(location.href) !== location.href;
+  const IS_LINK_PAGE = PAGE_KIND === 'link' && !IS_DIRECT_PATH;
+  const IS_PASS_PAGE = PAGE_KIND === 'pass';
+  const IS_CLICK_PAGE = PAGE_KIND === 'click';
 
   /* ------------------------------------------------------------------ *
    *  State
@@ -300,8 +545,10 @@
     bypassed: false,
     destination: null,
     target: null,
+    destinationAt: 0,
     navigating: false,
     navAttempts: 0,
+    waitTimer: null,
     stats: { socials: 0, monetizations: 0 },
   };
 
@@ -309,13 +556,38 @@
    *  Status badge (shadow DOM so page CSS can't touch it)
    * ------------------------------------------------------------------ */
   const BADGE_HIDDEN_KEY = 'wi-bypass-badge-hidden';
+  const CONFIG_KEY = 'wi-bypass-config';
+  const COUNT_KEY = 'wi-bypass-count';
 
   let badge = null;
   let badgeDot = null;
   let badgeText = null;
   let badgeStats = null;
   let badgeCopy = null;
+  let badgeGo = null;
+  let badgeGear = null;
+  let badgePanel = null;
+  let badgeLifetime = null;
   let lastStatus = { text: 'starting…', tone: '' };
+
+  const TOGGLE_FIELDS = [
+    ['skipSocials', 'Skip socials', 'Follow and join steps'],
+    ['skipMonetization', 'Skip ads', 'Articles, extensions and offers'],
+    ['blockPopups', 'Block popups', 'Stop ad tabs from opening'],
+    ['blockDetections', 'Block checks', 'Adblock, proxy and bot checks'],
+    ['hidePaywall', 'Hide paywall', 'Remove the sign-in modal'],
+    ['autoClick', 'Auto click', 'Click the final button'],
+    ['showStats', 'Show stats', 'Step counter in the badge'],
+    ['debug', 'Debug logs', 'Print packets to the console'],
+  ];
+
+  const NUMBER_FIELDS = [
+    { key: 'socialDelay', label: 'Social delay (ms)', min: 0, step: 50 },
+    { key: 'monetizationDelay', label: 'Ad delay (ms)', min: 0, step: 50 },
+    { key: 'destinationDelay', label: 'Destination wait (s)', min: 0, step: 1, scale: 1000 },
+    { key: 'destinationRetries', label: 'Destination retries', min: 0, max: 20, step: 1 },
+    { key: 'destinationRetryDelay', label: 'Retry delay (ms)', min: 50, step: 50 },
+  ];
 
   function readBadgePref() {
     try {
@@ -334,6 +606,122 @@
     } catch (err) {}
   }
 
+  function readLifetimeCount() {
+    try {
+      if (typeof localStorage === 'undefined') return 0;
+      return Math.max(0, parseInt(localStorage.getItem(COUNT_KEY) || '0', 10) || 0);
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  function bumpLifetimeCount() {
+    try {
+      if (typeof localStorage === 'undefined') return 0;
+      const count = readLifetimeCount() + 1;
+      localStorage.setItem(COUNT_KEY, String(count));
+      return count;
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  function saveConfig() {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(CONFIG_KEY, JSON.stringify(mergeConfig(DEFAULT_CONFIG, CONFIG)));
+    } catch (err) {}
+  }
+
+  function buildPanelHtml() {
+    const toggles = TOGGLE_FIELDS.map(([key, title, hint]) => `
+      <label class="row">
+        <span class="row-label"><b>${title}</b><small>${hint}</small></span>
+        <input class="sw" type="checkbox" data-toggle="${key}">
+        <span class="track"><span class="knob"></span></span>
+      </label>`).join('');
+
+    const numbers = NUMBER_FIELDS.map((field) => {
+      const max = field.max !== undefined ? ' max="' + field.max + '"' : '';
+      return `
+      <div class="num-row">
+        <label for="wi-num-${field.key}">${field.label}</label>
+        <input class="num" id="wi-num-${field.key}" type="number" data-number="${field.key}" min="${field.min}"${max} step="${field.step}">
+      </div>`;
+    }).join('');
+
+    return `
+      <div class="panel-head">
+        <span class="panel-title">Controls</span>
+        <span class="panel-sub">Saved on this browser</span>
+      </div>
+      <div class="rows">${toggles}</div>
+      <div class="divider"></div>
+      <div class="rows">${numbers}</div>
+      <div class="panel-foot">
+        <span class="lifetime">Links bypassed: 0</span>
+        <button class="btn ghost reset" type="button">Reset</button>
+      </div>
+    `;
+  }
+
+  function syncSettingsPanel() {
+    if (!badgePanel) return;
+    badgePanel.querySelectorAll('.sw').forEach((input) => {
+      const key = input.getAttribute('data-toggle');
+      input.checked = Boolean(CONFIG[key]);
+    });
+    badgePanel.querySelectorAll('.num').forEach((input) => {
+      const key = input.getAttribute('data-number');
+      const field = NUMBER_FIELDS.find((item) => item.key === key);
+      const scale = (field && field.scale) || 1;
+      input.value = String(Math.round((Number(CONFIG[key]) || 0) / scale));
+    });
+    if (badgeLifetime) badgeLifetime.textContent = 'Links bypassed: ' + readLifetimeCount();
+  }
+
+  function applyPanelSettings() {
+    if (!badgePanel) return;
+    const next = {};
+    badgePanel.querySelectorAll('.sw').forEach((input) => {
+      next[input.getAttribute('data-toggle')] = input.checked;
+    });
+    badgePanel.querySelectorAll('.num').forEach((input) => {
+      const key = input.getAttribute('data-number');
+      const field = NUMBER_FIELDS.find((item) => item.key === key);
+      const scale = (field && field.scale) || 1;
+      next[key] = Number(input.value) * scale;
+    });
+    Object.assign(CONFIG, mergeConfig(DEFAULT_CONFIG, next));
+    saveConfig();
+    syncSettingsPanel();
+    updateBadgeStats();
+    updateGoButton();
+    log('settings saved', CONFIG);
+  }
+
+  function resetConfig() {
+    Object.assign(CONFIG, DEFAULT_CONFIG);
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(CONFIG_KEY);
+    } catch (err) {}
+    syncSettingsPanel();
+    updateBadgeStats();
+    updateGoButton();
+    log('settings reset', CONFIG);
+  }
+
+  function toggleSettingsPanel(force) {
+    if (!badgePanel) return;
+    const open = typeof force === 'boolean' ? force : badgePanel.hidden;
+    badgePanel.hidden = !open;
+    if (badgeGear) {
+      badgeGear.classList.toggle('active', open);
+      badgeGear.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (open) syncSettingsPanel();
+  }
+
   function badgeAllowed() {
     if (!IS_LINK_PAGE && !IS_PASS_PAGE && !IS_CLICK_PAGE) return false;
     return resolveBadgeVisible(CONFIG.showBadge, readBadgePref());
@@ -350,6 +738,10 @@
     const root = badge.attachShadow({ mode: 'open' });
     root.innerHTML = `
       <style>
+        .wrap {
+          display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+          max-width: calc(100vw - 32px);
+        }
         .pill {
           display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
           max-width: calc(100vw - 32px);
@@ -362,6 +754,7 @@
           letter-spacing: 0.01em;
           user-select: none;
           white-space: nowrap;
+          backdrop-filter: blur(12px);
         }
         .dot {
           width: 8px; height: 8px; border-radius: 50%;
@@ -387,19 +780,116 @@
           color: #f4f4f6; border-radius: 999px;
           padding: 3px 9px; font: inherit; font-size: 11px; font-weight: 600;
           line-height: 1.2; cursor: pointer;
+          transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
         }
         .btn:hover { background: rgba(255, 255, 255, 0.16); }
         .btn:disabled { opacity: 0.38; cursor: default; }
         .btn.copied { background: rgba(52, 211, 153, 0.2); border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+        .btn.go { border-color: rgba(52, 211, 153, 0.38); color: #a7f3d0; }
+        .btn.go:not(:disabled):hover { background: rgba(52, 211, 153, 0.18); }
         .btn.hide { padding: 3px 8px; font-size: 13px; }
+        .btn.gear { display: inline-flex; align-items: center; justify-content: center; padding: 4px 7px; }
+        .btn.gear.active { background: rgba(124, 92, 255, 0.28); border-color: rgba(124, 92, 255, 0.55); color: #e7e0ff; }
+        .btn.ghost { background: transparent; color: rgba(244, 244, 246, 0.72); }
+        .btn.ghost:hover { background: rgba(255, 255, 255, 0.1); color: #f4f4f6; }
+        .panel {
+          width: min(304px, calc(100vw - 32px));
+          max-height: min(70vh, 460px);
+          overflow-y: auto;
+          padding: 14px;
+          border-radius: 18px;
+          background: linear-gradient(180deg, rgba(21, 21, 30, 0.98), rgba(12, 12, 18, 0.98));
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(124, 92, 255, 0.12);
+          color: #f4f4f6;
+          font: 500 12px/1.35 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+          backdrop-filter: blur(14px);
+          animation: panel-in 0.16s ease-out;
+        }
+        .panel[hidden] { display: none !important; }
+        @keyframes panel-in {
+          from { opacity: 0; transform: translateY(6px) scale(0.98); }
+          to { opacity: 1; transform: none; }
+        }
+        .panel-head {
+          display: flex; align-items: baseline; justify-content: space-between;
+          gap: 8px; margin-bottom: 10px;
+        }
+        .panel-title {
+          font-size: 11px; font-weight: 800; letter-spacing: 0.14em;
+          text-transform: uppercase; color: #cfc3ff;
+        }
+        .panel-sub { font-size: 10px; color: rgba(244, 244, 246, 0.5); }
+        .rows { display: flex; flex-direction: column; gap: 2px; }
+        .row {
+          display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; padding: 7px 4px; border-radius: 10px; cursor: pointer;
+        }
+        .row:hover { background: rgba(255, 255, 255, 0.045); }
+        .row-label { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+        .row-label b { font-weight: 650; font-size: 12px; }
+        .row-label small { font-size: 10px; color: rgba(244, 244, 246, 0.52); }
+        .sw { position: absolute; opacity: 0; pointer-events: none; }
+        .track {
+          position: relative; flex: none; width: 34px; height: 19px; border-radius: 999px;
+          background: rgba(255, 255, 255, 0.14);
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          transition: background 0.18s ease, border-color 0.18s ease;
+        }
+        .knob {
+          position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+          border-radius: 50%; background: #f4f4f6;
+          box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+          transition: transform 0.18s ease, background 0.18s ease;
+        }
+        .sw:checked + .track { background: rgba(124, 92, 255, 0.55); border-color: rgba(124, 92, 255, 0.85); }
+        .sw:checked + .track .knob { transform: translateX(15px); background: #fff; }
+        .sw:focus-visible + .track { outline: 2px solid #cfc3ff; outline-offset: 2px; }
+        .num-row {
+          display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; padding: 6px 4px;
+        }
+        .num-row label { font-size: 11px; color: rgba(244, 244, 246, 0.78); }
+        .num {
+          width: 86px; padding: 5px 8px; border-radius: 9px;
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          background: rgba(0, 0, 0, 0.3); color: #f4f4f6;
+          font: inherit; font-size: 11px; text-align: right;
+        }
+        .num:focus {
+          outline: none; border-color: rgba(124, 92, 255, 0.85);
+          box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.22);
+        }
+        .divider { height: 1px; margin: 8px 2px; background: rgba(255, 255, 255, 0.08); }
+        .panel-foot {
+          display: flex; align-items: center; justify-content: space-between;
+          gap: 8px; margin-top: 10px;
+        }
+        .lifetime { font-size: 10px; color: rgba(244, 244, 246, 0.55); }
+        @media (prefers-reduced-motion: reduce) {
+          .panel { animation: none; }
+          .dot, .track, .knob, .btn { transition: none !important; }
+        }
       </style>
-      <div class="pill">
-        <span class="dot"></span>
-        <span class="label">Work.ink Bypass</span>
-        <span class="text">starting…</span>
-        <span class="stats" title="Skipped steps: Social: 0 · Ads: 0">0 skipped</span>
-        <button class="btn copy" type="button" title="Copy destination link" disabled>Copy</button>
-        <button class="btn hide" type="button" title="Hide badge (Alt+Shift+B to show)">×</button>
+      <div class="wrap">
+        <div class="panel" hidden>${buildPanelHtml()}</div>
+        <div class="pill">
+          <span class="dot"></span>
+          <span class="label">Work.ink Bypass</span>
+          <span class="text">starting…</span>
+          <span class="stats" title="Skipped steps: Social: 0 · Ads: 0">0 skipped</span>
+          <button class="btn go" type="button" title="Go to destination (not ready yet)" disabled>Go</button>
+          <button class="btn copy" type="button" title="Copy destination link" disabled>Copy</button>
+          <button class="btn gear" type="button" title="Settings" aria-label="Settings" aria-expanded="false">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M1.5 3h9M1.5 6h9M1.5 9h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              <circle cx="4" cy="3" r="1.4" fill="#0e0e14" stroke="currentColor" stroke-width="1.3"/>
+              <circle cx="8" cy="6" r="1.4" fill="#0e0e14" stroke="currentColor" stroke-width="1.3"/>
+              <circle cx="5" cy="9" r="1.4" fill="#0e0e14" stroke="currentColor" stroke-width="1.3"/>
+            </svg>
+          </button>
+          <button class="btn hide" type="button" title="Hide badge (Alt+Shift+B to show)">×</button>
+        </div>
       </div>
     `;
 
@@ -407,9 +897,32 @@
     badgeText = root.querySelector('.text');
     badgeStats = root.querySelector('.stats');
     badgeCopy = root.querySelector('.copy');
+    badgeGo = root.querySelector('.go');
+    badgeGear = root.querySelector('.gear');
+    badgePanel = root.querySelector('.panel');
+    badgeLifetime = root.querySelector('.lifetime');
     const hideBtn = root.querySelector('.hide');
+    const resetBtn = root.querySelector('.reset');
 
     badgeCopy.addEventListener('click', onCopyClick);
+    badgeGo.addEventListener('click', (event) => {
+      if (event) event.stopPropagation();
+      goNow();
+    });
+    badgeGear.addEventListener('click', (event) => {
+      if (event) event.stopPropagation();
+      toggleSettingsPanel();
+    });
+    resetBtn.addEventListener('click', (event) => {
+      if (event) event.stopPropagation();
+      resetConfig();
+    });
+    root.querySelectorAll('.sw').forEach((input) => {
+      input.addEventListener('change', applyPanelSettings);
+    });
+    root.querySelectorAll('.num').forEach((input) => {
+      input.addEventListener('change', applyPanelSettings);
+    });
     hideBtn.addEventListener('click', () => {
       log('badge hidden by button');
       writeBadgePref(false);
@@ -420,6 +933,8 @@
     applyStatus();
     updateBadgeStats();
     updateCopyButton();
+    updateGoButton();
+    syncSettingsPanel();
   }
 
   function removeBadge() {
@@ -429,12 +944,17 @@
     badgeText = null;
     badgeStats = null;
     badgeCopy = null;
+    badgeGo = null;
+    badgeGear = null;
+    badgePanel = null;
+    badgeLifetime = null;
   }
 
   function applyStatus() {
     if (!badgeText) return;
-    badgeText.textContent = lastStatus.text;
-    badgeDot.className = 'dot' + (lastStatus.tone ? ' ' + lastStatus.tone : '');
+    if (badgeText.textContent !== lastStatus.text) badgeText.textContent = lastStatus.text;
+    const dotClass = 'dot' + (lastStatus.tone ? ' ' + lastStatus.tone : '');
+    if (badgeDot.className !== dotClass) badgeDot.className = dotClass;
   }
 
   function setStatus(text, tone) {
@@ -453,7 +973,8 @@
     const info = formatStats(state.stats);
     badgeStats.style.display = '';
     badgeStats.textContent = info.label;
-    badgeStats.title = 'Skipped steps: ' + info.detail;
+    badgeStats.title =
+      'Skipped steps: ' + info.detail + ' · Links bypassed: ' + readLifetimeCount();
   }
 
   function toggleBadge() {
@@ -466,6 +987,7 @@
       ensureBadge();
       updateBadgeStats();
       updateCopyButton();
+      updateGoButton();
       log('badge shown by shortcut');
     }
   }
@@ -474,10 +996,32 @@
     document.addEventListener(
       'keydown',
       (event) => {
+        const key = String(event.key || '').toLowerCase();
+        if (key === 'escape' && badgePanel && !badgePanel.hidden) {
+          toggleSettingsPanel(false);
+          return;
+        }
         if (!event.altKey || !event.shiftKey) return;
-        if (String(event.key || '').toLowerCase() !== 'b') return;
-        event.preventDefault();
-        toggleBadge();
+        if (key === 'b') {
+          event.preventDefault();
+          toggleBadge();
+          return;
+        }
+        if (key === 'g' && state.target) {
+          event.preventDefault();
+          goNow();
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      'click',
+      (event) => {
+        if (!badgePanel || badgePanel.hidden) return;
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        if (badge && path.includes(badge)) return;
+        toggleSettingsPanel(false);
       },
       true
     );
@@ -486,7 +1030,7 @@
   function getCopyTarget() {
     if (state.target) return state.target;
     try {
-      const decoded = decodeDuf(location.href);
+      const decoded = resolveDestination(location.href);
       if (decoded && decoded !== location.href) return decoded;
     } catch (err) {}
     return '';
@@ -656,14 +1200,12 @@
   }
 
   function onMonetization(ws, payload) {
-    if (!payload || typeof payload !== 'object') return;
-    const data = payload.payload || {};
-    if (!data.token) return;
-    const type = payload.type || 'browserExtension';
-    log('confirming token for', type);
+    const confirm = buildTokenConfirm(payload);
+    if (!confirm) return;
+    log('confirming token for', confirm.type);
     wsSend(ws, 'c_monetization', {
-      type: type,
-      payload: { event: 'confirm', token: data.token },
+      type: confirm.type,
+      payload: { event: 'confirm', token: confirm.token },
     });
   }
 
@@ -701,6 +1243,23 @@
     return Math.max(50, Number(CONFIG.destinationRetryDelay) || 800);
   }
 
+  function navigateDirectly(target) {
+    if (!target) return false;
+    try {
+      const link = document.createElement('a');
+      link.referrerPolicy = 'no-referrer';
+      link.rel = 'noreferrer';
+      link.href = target;
+      (document.body || document.documentElement).appendChild(link);
+      link.click();
+      link.remove();
+      return true;
+    } catch (err) {
+      log('anchor navigation failed', err);
+      return false;
+    }
+  }
+
   function navigateDirect() {
     const target = state.target;
     if (!target) return;
@@ -716,13 +1275,7 @@
         } else if (tries === 2) {
           location.assign(target);
         } else {
-          const link = document.createElement('a');
-          link.referrerPolicy = 'no-referrer';
-          link.rel = 'noreferrer';
-          link.href = target;
-          (document.body || document.documentElement).appendChild(link);
-          link.click();
-          link.remove();
+          navigateDirectly(target);
         }
       } catch (err) {
         log('direct navigation failed', err);
@@ -789,17 +1342,64 @@
     navigateDirect();
   }
 
-  function startDestination(target) {
-    state.navAttempts = 0;
+  function clearDestinationWait() {
+    if (state.waitTimer) {
+      clearTimeout(state.waitTimer);
+      state.waitTimer = null;
+    }
+  }
+
+  function updateGoButton() {
+    if (!badgeGo) return;
+    const target = state.target;
+    badgeGo.disabled = !target;
+    badgeGo.title = target ? 'Go to destination now (Alt+Shift+G)' : 'Go to destination (not ready yet)';
+  }
+
+  function showDestinationWait() {
+    clearDestinationWait();
+    const startedAt = state.destinationAt || Date.now();
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearDestinationWait();
+      setStatus('Done — going to destination', 'ok');
+      attemptDestination();
+    };
+    const tick = () => {
+      if (finished) return;
+      const delay = getDestinationWaitMs(CONFIG);
+      const remaining = computeRemainingWait(startedAt, Date.now(), delay);
+      if (remaining <= 0) {
+        finish();
+        return;
+      }
+      setStatus('Ready — going in ' + formatCountdown(remaining), 'ok');
+      state.waitTimer = setTimeout(tick, Math.min(remaining, 500));
+    };
+    tick();
+  }
+
+  function goNow() {
+    if (!state.target) return;
+    clearDestinationWait();
     setStatus('Done — going to destination', 'ok');
     attemptDestination();
+  }
+
+  function startDestination(target) {
+    state.navAttempts = 0;
+    state.destinationAt = Date.now();
+    updateGoButton();
+    showDestinationWait();
   }
 
   function onDestination(payload) {
     const raw = getDestinationUrl(payload);
     if (!raw) return;
 
-    const target = decodeDuf(raw);
+    const target = resolveDestination(raw);
     if (state.navigating && state.target === target) {
       log('duplicate destination, already going there', target);
       return;
@@ -808,15 +1408,16 @@
     state.destination = raw;
     state.target = target;
     state.navigating = true;
+    state.destinationAt = Date.now();
     log('destination raw:', raw);
     log('destination decoded:', target);
 
-    try {
-      const count = (parseInt(localStorage.getItem('wi-bypass-count') || '0', 10) || 0) + 1;
-      localStorage.setItem('wi-bypass-count', String(count));
-    } catch (err) {}
+    const lifetime = bumpLifetimeCount();
+    if (badgeLifetime) badgeLifetime.textContent = 'Links bypassed: ' + lifetime;
 
     updateCopyButton();
+    updateGoButton();
+    updateBadgeStats();
     startDestination(target);
   }
 
@@ -854,6 +1455,22 @@
     }
   }
 
+  function patchMessageEvent(event) {
+    try {
+      if (event && typeof event.data === 'string') {
+        const cleaned = sanitizeServerMessage(event.data, CONFIG.blockDetections);
+        if (cleaned !== event.data) {
+          Object.defineProperty(event, 'data', {
+            value: cleaned,
+            configurable: true,
+            enumerable: true,
+          });
+        }
+      }
+    } catch (err) {}
+    return event;
+  }
+
   function installWebSocketHook() {
     const NativeWebSocket = window.WebSocket;
     if (!NativeWebSocket || NativeWebSocket.__wiHooked) return;
@@ -866,8 +1483,78 @@
           : new NativeWebSocket(url, protocols);
 
       try {
-        ws.addEventListener('message', (event) => {
-          if (typeof event.data === 'string') onServerMessage(ws, event.data);
+        const nativeSend = ws.send.bind(ws);
+        ws.send = function (data) {
+          const filtered = filterClientPacket(data, CONFIG.blockDetections);
+          if (filtered === null) {
+            const packet = parsePacket(data);
+            log('blocked outgoing packet', packet && packet.type);
+            return;
+          }
+          return nativeSend(filtered);
+        };
+      } catch (err) {
+        log('websocket send hook failed', err);
+      }
+
+      try {
+        const nativeAdd = ws.addEventListener.bind(ws);
+        const nativeRemove = ws.removeEventListener.bind(ws);
+        const wrappedListeners = new WeakMap();
+        const wrapListener = (listener) => {
+          if (typeof listener !== 'function') return listener;
+          if (wrappedListeners.has(listener)) return wrappedListeners.get(listener);
+          const wrapped = function (event) {
+            return listener.call(this, patchMessageEvent(event));
+          };
+          wrappedListeners.set(listener, wrapped);
+          return wrapped;
+        };
+
+        ws.addEventListener = function (type, listener, options) {
+          if (type === 'message') return nativeAdd(type, wrapListener(listener), options);
+          return nativeAdd(type, listener, options);
+        };
+        ws.removeEventListener = function (type, listener, options) {
+          if (type === 'message' && wrappedListeners.has(listener)) {
+            return nativeRemove(type, wrappedListeners.get(listener), options);
+          }
+          return nativeRemove(type, listener, options);
+        };
+
+        let onmessageValue = null;
+        let onmessageWrapped = null;
+        try {
+          Object.defineProperty(ws, 'onmessage', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return onmessageValue;
+            },
+            set(handler) {
+              if (onmessageWrapped) {
+                nativeRemove('message', onmessageWrapped);
+                onmessageWrapped = null;
+              }
+              onmessageValue = typeof handler === 'function' ? handler : null;
+              if (onmessageValue) {
+                onmessageWrapped = function (event) {
+                  return onmessageValue.call(ws, patchMessageEvent(event));
+                };
+                nativeAdd('message', onmessageWrapped);
+              }
+            },
+          });
+        } catch (err) {
+          log('onmessage hook failed', err);
+        }
+
+        nativeAdd('message', (event) => {
+          readFrameText(event.data)
+            .then((text) => {
+              if (text) onServerMessage(ws, text);
+            })
+            .catch((err) => log('message read failed', err));
         });
       } catch (err) {
         log('websocket hook failed', err);
@@ -922,17 +1609,48 @@
   }
 
   /* ------------------------------------------------------------------ *
+   *  Detection guard
+   * ------------------------------------------------------------------ */
+  function installDetectionGuard() {
+    const nativeFetch = window.fetch;
+    if (typeof nativeFetch !== 'function' || nativeFetch.__wiGuarded) return;
+
+    function guardedFetch(input, init) {
+      if (CONFIG.blockDetections) {
+        try {
+          const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
+          const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          const clean = url.split('?')[0].replace(/\/$/, '');
+          if (clean === 'https://js.stripe.com/v3' && method === 'HEAD') {
+            log('blocked adblock check', url);
+            if (typeof Response === 'function') return Promise.resolve(new Response('', { status: 200 }));
+          }
+        } catch (err) {}
+      }
+      return nativeFetch.apply(this, arguments);
+    }
+
+    guardedFetch.__wiGuarded = true;
+    try {
+      window.fetch = guardedFetch;
+    } catch (err) {
+      log('fetch guard failed', err);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
    *  Popup blocker
    * ------------------------------------------------------------------ */
   function installPopupBlocker() {
-    if (!CONFIG.blockPopups) return;
-
     const nativeOpen = window.open;
     window.open = function (url, target, features) {
-      const href = String(url || '');
-      if (href.includes('workink.click') || href.includes('pass.work.ink')) {
-        log('blocked popup', href);
-        return null;
+      if (CONFIG.blockPopups) {
+        const href = String(url || '');
+        const parsed = parseUrlSafe(href, location.href);
+        if (!href || href === 'about:blank' || (parsed && isAdPopupHost(parsed.hostname))) {
+          log('blocked popup', href);
+          return null;
+        }
       }
       return nativeOpen.call(window, url, target, features);
     };
@@ -940,17 +1658,17 @@
     document.addEventListener(
       'click',
       (event) => {
+        if (!CONFIG.blockPopups) return;
         const link = event.target && event.target.closest ? event.target.closest('a') : null;
         if (!link) return;
 
         const href = link.href || '';
-        const isAdTab =
-          link.target === '_blank' ||
-          href.includes('pass.work.ink') ||
-          href.includes('workink.click');
-
-        if (!isAdTab) return;
-        if (href.includes('ko-fi.com') || href.includes('greasyfork.org') || href.includes('github.com')) return;
+        const blocked = shouldBlockPopupLink(href, {
+          target: link.target,
+          destination: state.target,
+          base: location.href,
+        });
+        if (!blocked) return;
 
         log('blocked popup link', href);
         event.preventDefault();
@@ -964,22 +1682,37 @@
    *  Paywall hider
    * ------------------------------------------------------------------ */
   function installPaywallHider() {
-    if (!CONFIG.hidePaywall) return;
-
     const css = `
       .main-modal { display: none !important; pointer-events: none !important; }
-      [id^="bsa-zone_"] { display: none !important; }
+      [id^="bsa-zone_"],
+      .adsbygoogle,
+      .adsense-wrapper,
+      .inline-ad,
+      .gpt-billboard-container,
+      #billboard-1,
+      #billboard-2,
+      #billboard-3,
+      #sidebar-ad-1,
+      #skyscraper-ad-1 { display: none !important; }
     `;
 
-    const addStyle = () => {
-      const style = document.createElement('style');
-      style.textContent = css;
+    const style = document.createElement('style');
+    style.id = 'wi-bypass-style';
+    style.textContent = css;
+    style.disabled = !CONFIG.hidePaywall;
+
+    const attach = () => {
+      if (style.isConnected) return;
       (document.head || document.documentElement).appendChild(style);
     };
 
-    whenDomReady(addStyle);
+    attach();
+    whenDomReady(attach);
 
     setInterval(() => {
+      attach();
+      style.disabled = !CONFIG.hidePaywall;
+      if (!CONFIG.hidePaywall) return;
       document.querySelectorAll('.main-modal').forEach((el) => {
         el.style.setProperty('display', 'none', 'important');
         el.style.setProperty('pointer-events', 'none', 'important');
@@ -1001,17 +1734,18 @@
   }
 
   function installAutoClicker() {
-    if (!CONFIG.autoClick) return;
-
     let destinationClicked = false;
     let offersSeenAt = 0;
+    const clickedCtas = new WeakSet();
 
     setInterval(() => {
+      if (!CONFIG.autoClick) return;
       if (destinationClicked || state.navigating) return;
 
       // 1. article "Learn more" button — fire a click the page can hear
       const article = document.querySelector('.cta-btn');
-      if (article) {
+      if (article && isVisible(article) && !clickedCtas.has(article)) {
+        clickedCtas.add(article);
         const evt = new MouseEvent('click', { bubbles: true, cancelable: false });
         evt._fromBypass = true;
         article.dispatchEvent(evt);
@@ -1020,12 +1754,12 @@
 
       // 2. final "Proceed to destination" button
       const offers = document.querySelector('#access-offers');
-      if (offers) {
+      if (offers && isVisible(offers)) {
         if (!offersSeenAt) {
           offersSeenAt = Date.now();
           return;
         }
-        if (Date.now() - offersSeenAt < CONFIG.destinationDelay) return;
+        if (Date.now() - offersSeenAt < getDestinationWaitMs(CONFIG)) return;
         destinationClicked = true;
         log('auto-clicking #access-offers');
         offers.click();
@@ -1035,7 +1769,7 @@
 
       // 3. access button (verifying / destination)
       const access = document.querySelector('.button.large.accessBtn');
-      if (access) {
+      if (access && isVisible(access)) {
         const modal = document.querySelector('.main-modal');
         const signInVisible =
           modal && modal.offsetParent !== null && getComputedStyle(modal).display !== 'none';
@@ -1053,8 +1787,17 @@
   /* ------------------------------------------------------------------ *
    *  Special pages
    * ------------------------------------------------------------------ */
+  function hidePage() {
+    try {
+      if (document.documentElement) {
+        document.documentElement.style.setProperty('display', 'none', 'important');
+      }
+    } catch (err) {}
+  }
+
   function handlePassPage() {
     // article tracking tab — we don't need it
+    hidePage();
     try {
       window.close();
     } catch (err) {}
@@ -1067,12 +1810,23 @@
 
   async function handleClickPage() {
     // external popup page — close it and ask the redirect API for the real destination
+    hidePage();
     try {
       window.close();
     } catch (err) {}
-    document.body && (document.body.innerHTML = '');
 
-    const uuid = new URLSearchParams(location.search).get('t');
+    const clearBody = () => {
+      try {
+        if (document.body) document.body.innerHTML = '';
+      } catch (err) {}
+    };
+    whenDomReady(clearBody);
+    setTimeout(clearBody, 500);
+
+    let uuid = '';
+    try {
+      uuid = new URLSearchParams(location.search).get('t') || '';
+    } catch (err) {}
     if (!uuid) return;
 
     try {
@@ -1081,7 +1835,7 @@
       const res = await fetch(`https://redirect-api.work.ink/externalPopups/${uuid}/destination`);
       const data = await res.json();
       if (data && data.destination) {
-        location.href = decodeDuf(data.destination);
+        location.replace(resolveDestination(data.destination));
       }
     } catch (err) {
       log('click page failed', err);
@@ -1089,16 +1843,16 @@
   }
 
   function handleDirectPage() {
-    // any page that still carries a duf param
-    const target = decodeDuf(location.href);
-    if (target === location.href) return;
+    // any page that still carries a duf param or an outgoing.work.ink link
+    const startHref = location.href;
+    const target = resolveDestination(startHref);
+    if (!target || target === startHref) return;
     log('direct page destination', target);
-
-    const link = document.createElement('a');
-    link.referrerPolicy = 'no-referrer';
-    link.rel = 'noreferrer';
-    link.href = target;
-    link.click();
+    state.target = target;
+    navigateDirectly(target);
+    whenDomReady(() => {
+      if (location.href === startHref) navigateDirectly(target);
+    });
   }
 
   /* ------------------------------------------------------------------ *
@@ -1108,6 +1862,7 @@
     log('boot on link page', CONFIG);
     installWebSocketHook();
     installBrowserExtensionMock();
+    installDetectionGuard();
     installPopupBlocker();
     installPaywallHider();
     installAutoClicker();
@@ -1116,12 +1871,13 @@
       setStatus('Waiting for link…', 'busy');
       updateBadgeStats();
       updateCopyButton();
+      updateGoButton();
     });
   } else if (IS_PASS_PAGE) {
     handlePassPage();
   } else if (IS_CLICK_PAGE) {
     handleClickPage();
   } else {
-    whenDomReady(handleDirectPage);
+    handleDirectPage();
   }
 })();

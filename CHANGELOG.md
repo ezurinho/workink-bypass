@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0 — 2026-12-29
+
+### Added
+- Controls panel in the badge: toggles for every option, delay fields, a reset button and the total links bypassed. Settings are saved in `wi-bypass-config`.
+- `blockDetections` option. It drops `c_adblocker_detected`, `c_monocle`, `c_env_check`, `c_focus_lost` and `c_bot_detected`, sets `isAdblockEnabled` to false in `s_link_info`, and answers the Stripe adblock check.
+- Countdown before the final click, a **Go** button and the `Alt+Shift+G` shortcut to skip the wait.
+- `outgoing.work.ink` destination decoder (base64url + XOR token). Nested `duf` and outgoing links resolve too.
+- Support for `workink.net`, `workink.me`, `*.workink.click` and `*.work.ink` link hosts.
+- Lifetime link counter (`wi-bypass-count`) in the controls panel and badge tooltip.
+- WebSocket frames sent as Blob or ArrayBuffer are read as text.
+- `Esc` closes the controls panel.
+
+### Changed
+- `destinationDelay` now really waits after the destination arrives before the final click. The 1.1.0 retry path skipped the wait.
+- The popup blocker lets the real destination link open in a new tab and blocks Monocle / Spur popups and blank popups.
+- The paywall style is added at document-start (no flash) and can be toggled live from the controls panel.
+- Popup, detection, auto-click and paywall hooks check the config on every call, so panel changes work without a reload.
+- The `.cta-btn` auto click runs once per element and only when the button is visible.
+- `mergeConfig` treats `off` and `no` as false strings too.
+- `duf` decoding handles a raw `+` turned into a space by the query parser.
+- `handleClickPage` hides the page right away, clears the body when it is ready, and uses `location.replace`.
+- Direct pages redirect at document-start with a real anchor and retry on DOM ready.
+- Token confirm accepts nested and flat `s_monetization` payloads.
+
+### Fixed
+- The destination retry flow no longer jumps out before `destinationDelay`.
+- The badge no longer re-writes the same status text on every countdown tick.
+- `work.ink/direct/?duf=...` pages are handled as direct pages instead of link pages.
+
 ## 1.1.0 — 2026-12-29
 
 ### Added

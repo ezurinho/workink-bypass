@@ -7,13 +7,21 @@ const path = require('node:path');
 
 const scriptPath = path.join(__dirname, 'workink-bypass.user.js');
 const scriptSource = fs.readFileSync(scriptPath, 'utf8');
+const readmeSource = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+const changelogSource = fs.readFileSync(path.join(__dirname, 'CHANGELOG.md'), 'utf8');
 
 const {
   DEFAULT_CONFIG,
   MONETIZATION_TYPES,
   FALLBACK_MONETIZATION_SEQUENCE,
+  OUTGOING_WORKINK_KEY,
+  BLOCKED_CLIENT_PACKETS,
   mergeConfig,
+  parseBool,
   decodeDuf,
+  decodeOutgoingWorkInkUrl,
+  resolveDestination,
+  classifyHost,
   getDestinationUrl,
   hasTypeName,
   detectMonetizations,
@@ -21,6 +29,14 @@ const {
   buildStepList,
   formatStats,
   resolveBadgeVisible,
+  shouldBlockPopupLink,
+  filterClientPacket,
+  sanitizeServerMessage,
+  buildTokenConfirm,
+  readFrameText,
+  getDestinationWaitMs,
+  computeRemainingWait,
+  formatCountdown,
 } = require('./workink-bypass.user.js');
 
 function makeDuf(url, urlSafe) {
@@ -29,8 +45,18 @@ function makeDuf(url, urlSafe) {
   return b64.split('').reverse().join('');
 }
 
-test('userscript header has version 1.1.0 and valid update URLs', () => {
-  assert.match(scriptSource, /@version\s+1\.1\.0/);
+function makeOutgoingToken(url) {
+  const bytes = Buffer.from(url, 'utf8');
+  const key = OUTGOING_WORKINK_KEY;
+  const out = Buffer.alloc(bytes.length);
+  for (let i = 0; i < bytes.length; i += 1) {
+    out[i] = bytes[i] ^ (key.charCodeAt(i % key.length) & 0xff);
+  }
+  return out.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+test('userscript header has version 1.2.0 and valid update URLs', () => {
+  assert.match(scriptSource, /@version\s+1\.2\.0/);
   assert.match(
     scriptSource,
     /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ezurinho\/workink-bypass\/main\/workink-bypass\.user\.js/
@@ -41,13 +67,41 @@ test('userscript header has version 1.1.0 and valid update URLs', () => {
   );
 });
 
-test('DEFAULT_CONFIG has the new 1.1.0 options', () => {
+test('userscript matches the work.ink mirrors and subdomains', () => {
+  for (const host of [
+    '*://work.ink/*',
+    '*://*.work.ink/*',
+    '*://workink.click/*',
+    '*://*.workink.click/*',
+    '*://workink.net/*',
+    '*://*.workink.net/*',
+    '*://workink.me/*',
+    '*://*.workink.me/*',
+    '*://*/direct/?*',
+  ]) {
+    assert.ok(scriptSource.includes('// @match        ' + host), 'missing match ' + host);
+  }
+});
+
+test('DEFAULT_CONFIG has the expected options', () => {
   assert.equal(DEFAULT_CONFIG.showStats, true);
   assert.equal(DEFAULT_CONFIG.showBadge, true);
+  assert.equal(DEFAULT_CONFIG.blockDetections, true);
+  assert.equal(DEFAULT_CONFIG.destinationDelay, 20000);
   assert.equal(DEFAULT_CONFIG.destinationRetries, 4);
   assert.equal(DEFAULT_CONFIG.destinationRetryDelay, 800);
   assert.equal(DEFAULT_CONFIG.debug, false);
   assert.ok(MONETIZATION_TYPES.includes('browserExtension2'));
+});
+
+test('docs cover the 1.2.0 options and release', () => {
+  assert.match(changelogSource, /## 1\.2\.0/);
+  for (const key of Object.keys(DEFAULT_CONFIG)) {
+    assert.ok(readmeSource.includes(key + ':'), 'README config block missing ' + key);
+  }
+  assert.ok(readmeSource.includes('Alt+Shift+G'));
+  assert.ok(readmeSource.includes('outgoing.work.ink'));
+  assert.ok(readmeSource.includes('blockDetections'));
 });
 
 test('decodeDuf decodes a reversed base64 duf param', () => {
@@ -87,6 +141,65 @@ test('decodeDuf keeps the input when duf is garbage', () => {
 test('decodeDuf keeps the input when decoded text is not a URL', () => {
   const link = 'https://work.ink/abc?duf=' + encodeURIComponent(makeDuf('hello world'));
   assert.equal(decodeDuf(link), link);
+});
+
+test('decodeDuf handles a raw plus sign turned into a space by the query parser', () => {
+  const target = 'https://example.com/?q=>>>';
+  const duf = makeDuf(target);
+  assert.ok(duf.includes('+'));
+  const link = 'https://work.ink/abc?duf=' + duf;
+  assert.equal(decodeDuf(link), target);
+});
+
+test('decodeOutgoingWorkInkUrl decodes query and path tokens', () => {
+  const target = 'https://example.com/final?x=1&y=2';
+  const token = makeOutgoingToken(target);
+  assert.equal(decodeOutgoingWorkInkUrl('https://outgoing.work.ink/?url=' + token), target);
+  assert.equal(decodeOutgoingWorkInkUrl('https://outgoing.work.ink/' + token), target);
+  assert.equal(decodeOutgoingWorkInkUrl('https://outgoing.work.ink/url=' + token), target);
+});
+
+test('decodeOutgoingWorkInkUrl keeps other links and bad tokens', () => {
+  const normal = 'https://work.ink/abc?duf=xyz';
+  assert.equal(decodeOutgoingWorkInkUrl(normal), normal);
+  assert.equal(
+    decodeOutgoingWorkInkUrl('https://outgoing.work.ink/not-a-token!!'),
+    'https://outgoing.work.ink/not-a-token!!'
+  );
+  assert.equal(decodeOutgoingWorkInkUrl('https://outgoing.work.ink/'), 'https://outgoing.work.ink/');
+  assert.equal(decodeOutgoingWorkInkUrl(''), '');
+  assert.equal(decodeOutgoingWorkInkUrl(null), null);
+});
+
+test('resolveDestination resolves duf, outgoing and nested links', () => {
+  const target = 'https://example.com/page?x=1';
+  const dufLink = 'https://work.ink/abc?duf=' + encodeURIComponent(makeDuf(target));
+  assert.equal(resolveDestination(dufLink), target);
+
+  const outgoing = 'https://outgoing.work.ink/?url=' + makeOutgoingToken(target);
+  assert.equal(resolveDestination(outgoing), target);
+
+  const nested = 'https://work.ink/abc?duf=' + encodeURIComponent(makeDuf(outgoing));
+  assert.equal(resolveDestination(nested), target);
+
+  assert.equal(resolveDestination('https://example.com/plain'), 'https://example.com/plain');
+  assert.equal(resolveDestination(''), '');
+});
+
+test('classifyHost finds link, pass, click and direct hosts', () => {
+  assert.equal(classifyHost('work.ink'), 'link');
+  assert.equal(classifyHost('www.work.ink'), 'link');
+  assert.equal(classifyHost('r.work.ink'), 'link');
+  assert.equal(classifyHost('WORK.INK.'), 'link');
+  assert.equal(classifyHost('workink.net'), 'link');
+  assert.equal(classifyHost('www.workink.me'), 'link');
+  assert.equal(classifyHost('pass.work.ink'), 'pass');
+  assert.equal(classifyHost('workink.click'), 'click');
+  assert.equal(classifyHost('a.workink.click'), 'click');
+  assert.equal(classifyHost('outgoing.work.ink'), 'direct');
+  assert.equal(classifyHost('example.com'), 'direct');
+  assert.equal(classifyHost(''), 'direct');
+  assert.equal(classifyHost(null), 'direct');
 });
 
 test('getDestinationUrl reads common payload fields', () => {
@@ -303,6 +416,31 @@ test('mergeConfig converts stored string values', () => {
   assert.equal(merged.socialDelay, 900);
 });
 
+test('parseBool handles booleans, numbers and stored strings', () => {
+  assert.equal(parseBool(true, false), true);
+  assert.equal(parseBool(false, true), false);
+  assert.equal(parseBool(1, false), true);
+  assert.equal(parseBool(0, true), false);
+  assert.equal(parseBool('true', false), true);
+  assert.equal(parseBool('yes', false), true);
+  assert.equal(parseBool(' OFF ', true), false);
+  assert.equal(parseBool('no', true), false);
+  assert.equal(parseBool('', true), false);
+  assert.equal(parseBool(undefined, true), true);
+  assert.equal(parseBool(null, false), false);
+});
+
+test('mergeConfig accepts off and no as false strings', () => {
+  const merged = mergeConfig(DEFAULT_CONFIG, {
+    blockPopups: 'off',
+    blockDetections: 'no',
+    hidePaywall: 'OFF',
+  });
+  assert.equal(merged.blockPopups, false);
+  assert.equal(merged.blockDetections, false);
+  assert.equal(merged.hidePaywall, false);
+});
+
 test('formatStats counts social and ad steps', () => {
   assert.deepEqual(formatStats({ socials: 2, monetizations: 1 }), {
     socials: 2,
@@ -325,4 +463,146 @@ test('resolveBadgeVisible uses the saved choice before the default', () => {
   assert.equal(resolveBadgeVisible(false, '1'), false);
   assert.equal(resolveBadgeVisible(false, true), false);
   assert.equal(resolveBadgeVisible(true, false), true);
+});
+
+test('shouldBlockPopupLink blocks ad hosts and blank tabs', () => {
+  assert.equal(shouldBlockPopupLink('https://workink.click/abc', {}), true);
+  assert.equal(shouldBlockPopupLink('https://pass.work.ink/xyz', {}), true);
+  assert.equal(shouldBlockPopupLink('https://monocle.spur.us/check', {}), true);
+  assert.equal(shouldBlockPopupLink('https://ads.example.net/offer', { target: '_blank' }), true);
+  assert.equal(shouldBlockPopupLink('https://workink.click/abc', { target: '_blank' }), true);
+});
+
+test('shouldBlockPopupLink allows safe links and the destination', () => {
+  assert.equal(shouldBlockPopupLink('', {}), false);
+  assert.equal(shouldBlockPopupLink('#top', {}), false);
+  assert.equal(shouldBlockPopupLink('javascript:void(0)', {}), false);
+  assert.equal(shouldBlockPopupLink('https://ko-fi.com/ezurinho', { target: '_blank' }), false);
+  assert.equal(shouldBlockPopupLink('https://github.com/ezurinho/workink-bypass', { target: '_blank' }), false);
+  assert.equal(shouldBlockPopupLink('https://greasyfork.org/en/scripts/1', { target: '_blank' }), false);
+  assert.equal(shouldBlockPopupLink('https://example.com/page', { target: '' }), false);
+  assert.equal(
+    shouldBlockPopupLink('https://example.com/page', {
+      target: '_blank',
+      destination: 'https://example.com/page',
+    }),
+    false
+  );
+  assert.equal(
+    shouldBlockPopupLink('https://example.com/other', {
+      target: '_blank',
+      destination: 'https://example.com/page',
+    }),
+    true
+  );
+  assert.equal(shouldBlockPopupLink('/relative/path', { target: '_blank', base: 'https://work.ink/abc' }), true);
+});
+
+test('filterClientPacket drops check and detection packets', () => {
+  assert.deepEqual(BLOCKED_CLIENT_PACKETS, [
+    'c_adblocker_detected',
+    'c_monocle',
+    'c_env_check',
+    'c_focus_lost',
+    'c_bot_detected',
+  ]);
+  for (const type of BLOCKED_CLIENT_PACKETS) {
+    const packet = JSON.stringify({ type, payload: {} });
+    assert.equal(filterClientPacket(packet), null);
+    assert.equal(filterClientPacket(packet, true), null);
+    assert.equal(filterClientPacket(packet, false), packet);
+  }
+});
+
+test('filterClientPacket keeps normal packets and unknown data', () => {
+  const announce = JSON.stringify({ type: 'c_announce', payload: { linkCustom: 'abc' } });
+  const ping = JSON.stringify({ type: 'c_ping', payload: {} });
+  assert.equal(filterClientPacket(announce), announce);
+  assert.equal(filterClientPacket(ping), ping);
+  assert.equal(filterClientPacket('not json'), 'not json');
+  assert.equal(filterClientPacket(''), '');
+  assert.equal(filterClientPacket(null), null);
+  const blob = { type: 'c_adblocker_detected' };
+  assert.equal(filterClientPacket(blob), blob);
+});
+
+test('sanitizeServerMessage turns off isAdblockEnabled in link info', () => {
+  const raw = JSON.stringify({
+    type: 's_link_info',
+    payload: { isAdblockEnabled: true, socials: [{ url: 'https://x.test/a' }] },
+  });
+  const cleaned = sanitizeServerMessage(raw);
+  const parsed = JSON.parse(cleaned);
+  assert.equal(parsed.payload.isAdblockEnabled, false);
+  assert.deepEqual(parsed.payload.socials, [{ url: 'https://x.test/a' }]);
+  assert.equal(sanitizeServerMessage(raw, false), raw);
+});
+
+test('sanitizeServerMessage leaves other messages alone', () => {
+  const other = JSON.stringify({ type: 's_recaptcha_okay', payload: { isAdblockEnabled: true } });
+  assert.equal(sanitizeServerMessage(other), other);
+  const alreadyOk = JSON.stringify({ type: 's_link_info', payload: { isAdblockEnabled: false } });
+  assert.equal(sanitizeServerMessage(alreadyOk), alreadyOk);
+  assert.equal(sanitizeServerMessage('bad json'), 'bad json');
+  assert.equal(sanitizeServerMessage(null), null);
+  const emptyPayload = JSON.stringify({ type: 's_link_info', payload: null });
+  assert.equal(sanitizeServerMessage(emptyPayload), emptyPayload);
+});
+
+test('buildTokenConfirm reads nested and flat tokens', () => {
+  assert.deepEqual(buildTokenConfirm({ type: 'browserExtension', payload: { token: 'abc' } }), {
+    type: 'browserExtension',
+    token: 'abc',
+  });
+  assert.deepEqual(buildTokenConfirm({ payload: { token: 't1' } }), {
+    type: 'browserExtension',
+    token: 't1',
+  });
+  assert.deepEqual(buildTokenConfirm({ type: 'pdfeditor', token: 'flat' }), {
+    type: 'pdfeditor',
+    token: 'flat',
+  });
+  assert.equal(buildTokenConfirm({ type: 'norton', payload: {} }), null);
+  assert.equal(buildTokenConfirm(null), null);
+  assert.equal(buildTokenConfirm('token'), null);
+});
+
+test('readFrameText reads string, Blob and ArrayBuffer frames', async () => {
+  const text = JSON.stringify({ type: 's_link_destination', payload: { url: 'https://example.com/' } });
+  assert.equal(await readFrameText(text), text);
+  assert.equal(await readFrameText(new Blob([text])), text);
+  const bytes = new TextEncoder().encode(text);
+  assert.equal(await readFrameText(bytes.buffer), text);
+  assert.equal(await readFrameText(bytes), text);
+  assert.equal(await readFrameText(null), '');
+  assert.equal(await readFrameText(undefined), '');
+});
+
+test('getDestinationWaitMs returns a safe non-negative delay', () => {
+  assert.equal(getDestinationWaitMs({ destinationDelay: 20000 }), 20000);
+  assert.equal(getDestinationWaitMs({ destinationDelay: '5000' }), 5000);
+  assert.equal(getDestinationWaitMs({ destinationDelay: 0 }), 0);
+  assert.equal(getDestinationWaitMs({ destinationDelay: -10 }), 0);
+  assert.equal(getDestinationWaitMs({ destinationDelay: 'abc' }), 0);
+  assert.equal(getDestinationWaitMs(null), 0);
+});
+
+test('computeRemainingWait counts down and clamps', () => {
+  assert.equal(computeRemainingWait(1000, 5000, 10000), 6000);
+  assert.equal(computeRemainingWait(1000, 20000, 10000), 0);
+  assert.equal(computeRemainingWait(5000, 1000, 10000), 10000);
+  assert.equal(computeRemainingWait(1000, 2000, 0), 0);
+  assert.equal(computeRemainingWait('bad', 2000, 5000), 5000);
+});
+
+test('formatCountdown shows seconds and minutes', () => {
+  assert.equal(formatCountdown(0), '0s');
+  assert.equal(formatCountdown(1), '1s');
+  assert.equal(formatCountdown(1000), '1s');
+  assert.equal(formatCountdown(20000), '20s');
+  assert.equal(formatCountdown(59000), '59s');
+  assert.equal(formatCountdown(60000), '1m 00s');
+  assert.equal(formatCountdown(65000), '1m 05s');
+  assert.equal(formatCountdown(-5), '0s');
+  assert.equal(formatCountdown('bad'), '0s');
 });
