@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.2.0
+// @version      1.3.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -22,6 +22,8 @@
 
 (function () {
   'use strict';
+
+  const SCRIPT_VERSION = '1.3.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -146,6 +148,7 @@
         } catch (err) {}
       }
     } catch (err) {
+      recordError('duf decode', err);
       log('duf decode failed', err);
     }
     return url;
@@ -489,10 +492,893 @@
   }
 
   /* ------------------------------------------------------------------ *
+   *  Repo agent core (built from src/agent.js — do not edit by hand)
+   * ------------------------------------------------------------------ */
+  // >>> agent-core:start
+  // Built from src/agent.js by tools/build.mjs. Do not edit this block by hand.
+  /* Repo agent core for workink-bypass.
+   *
+   * One small autonomous agent per ezurinho repo. No LLM, no chat, no network.
+   * It runs the same loop everywhere:
+   *   OBSERVE -> DECIDE -> ACT -> LEARN
+   *
+   * This file is pure JavaScript: no DOM, no Node APIs.
+   * The Node CLI (tools/agent-cli.mjs) imports it.
+   * tools/build.mjs copies it into workink-bypass.user.js.
+   */
+  (function (root, factory) {
+    'use strict';
+    var api = factory();
+    if (typeof module === 'object' && module && module.exports) module.exports = api;
+    if (root && typeof root === 'object') root.WorkinkBypassAgent = api;
+  })(typeof window !== 'undefined' ? window : null, function () {
+    'use strict';
+
+    var REPO = 'ezurinho/workink-bypass';
+    var MEMORY_VERSION = 1;
+    var HISTORY_LIMIT = 200;
+    var BLOCK_AFTER_FAILURES = 2;
+
+    var BROWSER_KEYS = {
+      config: 'wi-bypass-config',
+      badge: 'wi-bypass-badge-hidden',
+      count: 'wi-bypass-count',
+      errors: 'wi-bypass-errors',
+      memory: 'wi-bypass-agent-memory',
+    };
+
+    /* ------------------------------------------------------------------ *
+     *  Small helpers
+     * ------------------------------------------------------------------ */
+
+    function isObject(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function toCount(value) {
+      var n = Number(value);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+
+    function round4(value) {
+      var n = Number(value);
+      return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
+    }
+
+    function nowIso(now) {
+      if (now instanceof Date) return now.toISOString();
+      if (typeof now === 'string' && now) return now;
+      return new Date().toISOString();
+    }
+
+    function clamp01(value) {
+      var n = Number(value);
+      if (!Number.isFinite(n)) return 0;
+      return Math.min(1, Math.max(0, n));
+    }
+
+    function contextOf(candidate) {
+      return candidate && candidate.context != null ? String(candidate.context) : '';
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Memory (same schema in the repo and in the userscript)
+     * ------------------------------------------------------------------ */
+
+    function createMemory() {
+      return { version: MEMORY_VERSION, stats: {}, blocked: [], history: [] };
+    }
+
+    function normalizeStat(stat) {
+      var out = { wins: 0, losses: 0, tries: 0, last: null };
+      if (!isObject(stat)) return out;
+      out.wins = toCount(stat.wins);
+      out.losses = toCount(stat.losses);
+      out.tries = Math.max(toCount(stat.tries), out.wins + out.losses);
+      out.last = typeof stat.last === 'string' ? stat.last : null;
+      return out;
+    }
+
+    function findBlocked(list, kind, context) {
+      for (var i = 0; i < list.length; i += 1) {
+        if (list[i] && list[i].kind === kind && list[i].context === context) return list[i];
+      }
+      return null;
+    }
+
+    function normalizeMemory(raw) {
+      var mem = createMemory();
+      if (!isObject(raw)) return mem;
+
+      if (isObject(raw.stats)) {
+        Object.keys(raw.stats).forEach(function (kind) {
+          if (!kind) return;
+          mem.stats[kind] = normalizeStat(raw.stats[kind]);
+        });
+      }
+
+      if (Array.isArray(raw.blocked)) {
+        raw.blocked.forEach(function (entry) {
+          if (!isObject(entry) || typeof entry.kind !== 'string' || !entry.kind) return;
+          var context = contextOf(entry);
+          var failures = toCount(entry.failures);
+          if (failures < BLOCK_AFTER_FAILURES) return;
+          var existing = findBlocked(mem.blocked, entry.kind, context);
+          var since = typeof entry.since === 'string' ? entry.since : null;
+          if (existing) {
+            existing.failures = Math.max(existing.failures, failures);
+            existing.since = existing.since || since;
+          } else {
+            mem.blocked.push({ kind: entry.kind, context: context, failures: failures, since: since });
+          }
+        });
+      }
+
+      if (Array.isArray(raw.history)) {
+        mem.history = raw.history
+          .filter(isObject)
+          .map(function (item) {
+            return {
+              ts: typeof item.ts === 'string' ? item.ts : '',
+              kind: typeof item.kind === 'string' ? item.kind : '',
+              context: contextOf(item),
+              score: round4(item.score),
+              ok: Boolean(item.ok),
+              detail: typeof item.detail === 'string' ? item.detail.slice(0, 500) : '',
+            };
+          })
+          .filter(function (item) {
+            return item.kind;
+          });
+        if (mem.history.length > HISTORY_LIMIT) {
+          mem.history = mem.history.slice(mem.history.length - HISTORY_LIMIT);
+        }
+      }
+
+      return mem;
+    }
+
+    function rate(memory, kind) {
+      var stats = memory && isObject(memory.stats) ? memory.stats : {};
+      var stat = stats[kind];
+      var wins = stat ? toCount(stat.wins) : 0;
+      var losses = stat ? toCount(stat.losses) : 0;
+      return (wins + 1) / (wins + losses + 2);
+    }
+
+    function hitRate(memory) {
+      var stats = memory && isObject(memory.stats) ? memory.stats : {};
+      var wins = 0;
+      var tries = 0;
+      Object.keys(stats).forEach(function (kind) {
+        var stat = stats[kind];
+        wins += toCount(stat && stat.wins);
+        tries += toCount(stat && stat.tries);
+      });
+      return tries > 0 ? wins / tries : 0;
+    }
+
+    function isBlocked(memory, candidate) {
+      if (!candidate) return false;
+      var kind = String(candidate.kind || '');
+      var context = contextOf(candidate);
+      var list = memory && Array.isArray(memory.blocked) ? memory.blocked : [];
+      return list.some(function (entry) {
+        return entry && entry.kind === kind && contextOf(entry) === context && toCount(entry.failures) >= BLOCK_AFTER_FAILURES;
+      });
+    }
+
+    function consecutiveFailures(history, kind, context) {
+      var count = 0;
+      for (var i = history.length - 1; i >= 0; i -= 1) {
+        var item = history[i];
+        if (!item || item.kind !== kind || contextOf(item) !== context) continue;
+        if (item.ok) break;
+        count += 1;
+      }
+      return count;
+    }
+
+    function summarizeMemory(memory) {
+      var mem = normalizeMemory(memory);
+      var perKind = {};
+      var wins = 0;
+      var tries = 0;
+
+      Object.keys(mem.stats)
+        .sort()
+        .forEach(function (kind) {
+          var stat = mem.stats[kind];
+          wins += stat.wins;
+          tries += stat.tries;
+          perKind[kind] = {
+            wins: stat.wins,
+            losses: stat.losses,
+            tries: stat.tries,
+            rate: round4(rate(mem, kind)),
+            last: stat.last || null,
+          };
+        });
+
+      var blocked = mem.blocked
+        .filter(function (entry) {
+          return toCount(entry.failures) >= BLOCK_AFTER_FAILURES;
+        })
+        .map(function (entry) {
+          return { kind: entry.kind, context: entry.context, failures: entry.failures, since: entry.since || null };
+        });
+
+      return {
+        hit_rate: tries > 0 ? round4(wins / tries) : 0,
+        wins: wins,
+        tries: tries,
+        per_kind: perKind,
+        blocked: blocked,
+        blocked_count: blocked.length,
+        last: mem.history.length ? mem.history[mem.history.length - 1] : null,
+      };
+    }
+
+    function formatReportLine(title, memory) {
+      var summary = summarizeMemory(memory);
+      var pct = Math.round(summary.hit_rate * 100);
+      return (
+        'agent: ' +
+        (title || 'nothing to do') +
+        ' · hit rate ' +
+        pct +
+        '% (' +
+        summary.wins +
+        '/' +
+        summary.tries +
+        ') · ' +
+        summary.blocked_count +
+        ' blocked'
+      );
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Scoring and learning
+     * ------------------------------------------------------------------ */
+
+    function scoreCandidate(base, learnedRate) {
+      var b = clamp01(base);
+      var r = Number(learnedRate);
+      if (!Number.isFinite(r)) r = 0.5;
+      return round4(b * (0.25 + 0.75 * r));
+    }
+
+    function rankCandidates(candidates, memory) {
+      var mem = normalizeMemory(memory);
+      var list = (Array.isArray(candidates) ? candidates : [])
+        .filter(Boolean)
+        .map(function (item) {
+          var kind = String(item.kind || '');
+          var context = contextOf(item);
+          var base = clamp01(item.base);
+          return {
+            id: String(item.id || kind + ':' + context),
+            kind: kind,
+            context: context,
+            title: String(item.title || kind || 'action'),
+            reason: String(item.reason || ''),
+            base: round4(base),
+            score: scoreCandidate(base, rate(mem, kind)),
+            expected: String(item.expected || ''),
+          };
+        });
+
+      list.sort(function (a, b) {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.base !== a.base) return b.base - a.base;
+        if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
+        if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+        return 0;
+      });
+
+      return list;
+    }
+
+    function learnMemory(memory, candidate, result, now) {
+      var mem = normalizeMemory(memory);
+      var ts = nowIso(now);
+      var kind = String((candidate && (candidate.kind || candidate.id)) || 'unknown');
+      var context = contextOf(candidate);
+      var ok = Boolean(result && result.ok);
+      var detail = String((result && result.detail) || '').slice(0, 500);
+
+      var stat = mem.stats[kind] || { wins: 0, losses: 0, tries: 0, last: null };
+      stat.tries += 1;
+      if (ok) stat.wins += 1;
+      else stat.losses += 1;
+      stat.last = ts;
+      mem.stats[kind] = stat;
+
+      mem.history.push({
+        ts: ts,
+        kind: kind,
+        context: context,
+        score: round4(candidate && candidate.score),
+        ok: ok,
+        detail: detail,
+      });
+      if (mem.history.length > HISTORY_LIMIT) {
+        mem.history = mem.history.slice(mem.history.length - HISTORY_LIMIT);
+      }
+
+      var existing = findBlocked(mem.blocked, kind, context);
+      if (ok) {
+        if (existing) mem.blocked.splice(mem.blocked.indexOf(existing), 1);
+      } else {
+        var streak = consecutiveFailures(mem.history, kind, context);
+        var previous = existing ? toCount(existing.failures) : 0;
+        var failures = Math.max(streak, previous + 1);
+        if (failures >= BLOCK_AFTER_FAILURES) {
+          if (existing) {
+            existing.failures = failures;
+          } else {
+            mem.blocked.push({ kind: kind, context: context, failures: failures, since: ts });
+          }
+        }
+      }
+
+      return mem;
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Agent loop: observe, decide, act, learn, run_cycle, status
+     * ------------------------------------------------------------------ */
+
+    function createAgent(env) {
+      var options = env || {};
+      var actions = options.actions || {};
+
+      function loadMemory() {
+        var raw = null;
+        try {
+          raw = typeof options.loadMemory === 'function' ? options.loadMemory() : null;
+        } catch (err) {
+          raw = null;
+        }
+        return normalizeMemory(raw);
+      }
+
+      function saveMemory(memory) {
+        var normalized = normalizeMemory(memory);
+        if (typeof options.saveMemory === 'function') options.saveMemory(normalized);
+        return normalized;
+      }
+
+      function now() {
+        return typeof options.now === 'function' ? options.now() : new Date();
+      }
+
+      function observe() {
+        if (typeof options.observe !== 'function') throw new Error('agent: observe is not configured');
+        return options.observe();
+      }
+
+      function candidatesFrom(observation) {
+        var obs = observation || {};
+        var rules = options.rules;
+        if (typeof rules === 'function') {
+          var produced = rules(obs);
+          return Array.isArray(produced) ? produced : [];
+        }
+        if (Array.isArray(rules)) {
+          var out = [];
+          rules.forEach(function (rule) {
+            if (!rule || typeof rule.when !== 'function' || !rule.when(obs)) return;
+            out.push({
+              kind: rule.kind,
+              context: typeof rule.context === 'function' ? rule.context(obs) : rule.context || '',
+              title: typeof rule.title === 'function' ? rule.title(obs) : rule.title || rule.kind,
+              reason: typeof rule.reason === 'function' ? rule.reason(obs) : rule.reason || '',
+              base: rule.base,
+              expected: typeof rule.expected === 'function' ? rule.expected(obs) : rule.expected || '',
+            });
+          });
+          return out;
+        }
+        return [];
+      }
+
+      function decide(observation) {
+        return rankCandidates(candidatesFrom(observation), loadMemory());
+      }
+
+      function act(candidate, actOptions) {
+        if (!candidate || !candidate.kind) return { ok: false, changed: [], detail: 'no candidate' };
+        var handler = actions[candidate.kind];
+        if (typeof handler !== 'function') {
+          return { ok: false, changed: [], detail: 'no action for kind ' + candidate.kind };
+        }
+        try {
+          var result = handler(candidate, actOptions || {});
+          if (!result || typeof result !== 'object') {
+            return { ok: false, changed: [], detail: 'action returned no result' };
+          }
+          var changed = Array.isArray(result.changed)
+            ? result.changed.slice()
+            : result.changed
+              ? [String(result.changed)]
+              : [];
+          return { ok: Boolean(result.ok), changed: changed, detail: String(result.detail || '') };
+        } catch (err) {
+          return { ok: false, changed: [], detail: 'action failed: ' + String(err && err.message ? err.message : err) };
+        }
+      }
+
+      function learn(candidate, result) {
+        var updated = learnMemory(loadMemory(), candidate, result, now());
+        saveMemory(updated);
+        return summarizeMemory(updated);
+      }
+
+      function runCycle(cycleOptions) {
+        var opts = cycleOptions || {};
+        var dryRun = Boolean(opts.dryRun);
+        var observation = observe();
+        var memory = loadMemory();
+        var ranked = rankCandidates(candidatesFrom(observation), memory);
+        var runnable = [];
+        var skipped = [];
+
+        ranked.forEach(function (candidate) {
+          if (isBlocked(memory, candidate)) skipped.push(candidate);
+          else runnable.push(candidate);
+        });
+
+        var chosen = runnable.length ? runnable[0] : null;
+        var result = null;
+
+        if (dryRun) {
+          result = null;
+        } else if (chosen) {
+          result = act(chosen, opts);
+          memory = learnMemory(memory, chosen, result, now());
+          saveMemory(memory);
+        } else {
+          saveMemory(memory);
+        }
+
+        return {
+          observation: observation,
+          candidates: runnable,
+          skipped_blocked: skipped,
+          chosen: chosen,
+          result: result,
+          memory: summarizeMemory(memory),
+          report_line: formatReportLine(chosen ? chosen.title : 'nothing to do', memory),
+          dry_run: dryRun,
+        };
+      }
+
+      function status() {
+        return summarizeMemory(loadMemory());
+      }
+
+      return {
+        observe: observe,
+        decide: decide,
+        act: act,
+        learn: learn,
+        run_cycle: runCycle,
+        runCycle: runCycle,
+        status: status,
+      };
+    }
+
+    /* ------------------------------------------------------------------ *
+     *  Browser side: the userscript checks its own localStorage stores
+     * ------------------------------------------------------------------ */
+
+    function safeGet(storage, key) {
+      try {
+        return storage && typeof storage.getItem === 'function' ? storage.getItem(key) : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    function safeSet(storage, key, value) {
+      try {
+        if (storage && typeof storage.setItem === 'function') {
+          storage.setItem(key, value);
+          return true;
+        }
+      } catch (err) {}
+      return false;
+    }
+
+    function safeRemove(storage, key) {
+      try {
+        if (storage && typeof storage.removeItem === 'function') {
+          storage.removeItem(key);
+          return true;
+        }
+      } catch (err) {}
+      return false;
+    }
+
+    function inspectConfigStore(storage, defaultConfig) {
+      var raw = safeGet(storage, BROWSER_KEYS.config);
+      if (raw === null || raw === undefined || raw === '') return { ok: true, parsed: null, issues: [] };
+      var parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return { ok: false, parsed: null, issues: ['saved settings are not valid JSON'] };
+      }
+      if (!isObject(parsed)) return { ok: false, parsed: null, issues: ['saved settings are not an object'] };
+      var issues = [];
+      var defaults = isObject(defaultConfig) ? defaultConfig : {};
+      Object.keys(parsed).forEach(function (key) {
+        if (!Object.prototype.hasOwnProperty.call(defaults, key)) {
+          issues.push('unknown key ' + key);
+          return;
+        }
+        var fallback = defaults[key];
+        var value = parsed[key];
+        if (typeof fallback === 'boolean') {
+          if (typeof value !== 'boolean' && typeof value !== 'string' && typeof value !== 'number') {
+            issues.push('bad value for ' + key);
+          }
+        } else if (typeof fallback === 'number') {
+          var num = Number(value);
+          if (!Number.isFinite(num) || num < 0) issues.push('bad value for ' + key);
+        }
+      });
+      return { ok: issues.length === 0, parsed: parsed, issues: issues };
+    }
+
+    function inspectMemoryStore(storage) {
+      var raw = safeGet(storage, BROWSER_KEYS.memory);
+      if (raw === null || raw === undefined || raw === '') return { ok: true, issues: [] };
+      var parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return { ok: false, issues: ['agent memory is not valid JSON'] };
+      }
+      if (!isObject(parsed)) return { ok: false, issues: ['agent memory is not an object'] };
+      if (parsed.version !== MEMORY_VERSION) return { ok: false, issues: ['agent memory version is ' + parsed.version] };
+      if (!isObject(parsed.stats)) return { ok: false, issues: ['agent memory has no stats'] };
+      if (!Array.isArray(parsed.blocked)) return { ok: false, issues: ['agent memory has no blocked list'] };
+      if (!Array.isArray(parsed.history)) return { ok: false, issues: ['agent memory has no history'] };
+      return { ok: true, issues: [] };
+    }
+
+    function inspectErrorLog(storage) {
+      var raw = safeGet(storage, BROWSER_KEYS.errors);
+      if (raw === null || raw === undefined || raw === '') return { ok: true, issues: [] };
+      var parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return { ok: false, issues: ['error log is not valid JSON'] };
+      }
+      if (!Array.isArray(parsed)) return { ok: false, issues: ['error log is not an array'] };
+      if (parsed.length > 10) return { ok: false, issues: ['error log has ' + parsed.length + ' entries'] };
+      var bad = parsed.some(function (item) {
+        return !(typeof item === 'string' || isObject(item));
+      });
+      if (bad) return { ok: false, issues: ['error log has bad entries'] };
+      return { ok: true, issues: [] };
+    }
+
+    function createBrowserAgent(options) {
+      var opts = options || {};
+      var storage = opts.storage || null;
+      var defaultConfig = isObject(opts.defaultConfig) ? opts.defaultConfig : {};
+      var version = String(opts.version || '0.0.0');
+      var nowFn = typeof opts.now === 'function' ? opts.now : function () { return new Date(); };
+      var merge =
+        typeof opts.mergeConfig === 'function'
+          ? opts.mergeConfig
+          : function (defaults, extra) {
+              var out = {};
+              Object.keys(defaults || {}).forEach(function (key) {
+                out[key] =
+                  extra && Object.prototype.hasOwnProperty.call(extra, key) && extra[key] !== undefined && extra[key] !== null
+                    ? extra[key]
+                    : defaults[key];
+              });
+              return out;
+            };
+
+      function storageReady() {
+        return Boolean(storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function');
+      }
+
+      function readErrors() {
+        var raw = safeGet(storage, BROWSER_KEYS.errors);
+        if (!raw) return [];
+        try {
+          var parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return [];
+          return parsed
+            .map(function (item) {
+              if (typeof item === 'string') return item;
+              if (isObject(item)) {
+                return String(item.ts || '') + ' ' + String(item.scope || 'script') + ': ' + String(item.message || '');
+              }
+              return '';
+            })
+            .filter(Boolean)
+            .slice(-10);
+        } catch (err) {
+          return ['error log is not valid JSON'];
+        }
+      }
+
+      function observe() {
+        var ready = storageReady();
+        var checks = [];
+        var configInfo = ready ? inspectConfigStore(storage, defaultConfig) : { ok: false, issues: ['storage unavailable'] };
+        var memoryInfo = ready ? inspectMemoryStore(storage) : { ok: false, issues: ['storage unavailable'] };
+        var logInfo = ready ? inspectErrorLog(storage) : { ok: false, issues: ['storage unavailable'] };
+        var badgeRaw = ready ? safeGet(storage, BROWSER_KEYS.badge) : null;
+        var countRaw = ready ? safeGet(storage, BROWSER_KEYS.count) : null;
+
+        checks.push({
+          name: 'storage',
+          ok: ready,
+          detail: ready ? 'localStorage is ready' : 'localStorage is not available',
+        });
+        checks.push({
+          name: 'config_store',
+          ok: ready && configInfo.ok,
+          detail: !ready ? 'storage unavailable' : configInfo.ok ? 'saved settings are clean' : configInfo.issues.join('; '),
+        });
+        checks.push({
+          name: 'memory_store',
+          ok: ready && memoryInfo.ok,
+          detail: !ready ? 'storage unavailable' : memoryInfo.ok ? 'agent memory is valid' : memoryInfo.issues.join('; '),
+        });
+        var badgeOk = ready && (badgeRaw === null || badgeRaw === undefined || badgeRaw === '0' || badgeRaw === '1');
+        checks.push({
+          name: 'badge_store',
+          ok: badgeOk,
+          detail: !ready ? 'storage unavailable' : badgeOk ? 'badge choice is clean' : 'badge choice is ' + JSON.stringify(badgeRaw),
+        });
+        var countOk = ready && (countRaw === null || countRaw === undefined || /^\d+$/.test(String(countRaw)));
+        checks.push({
+          name: 'count_store',
+          ok: countOk,
+          detail: !ready ? 'storage unavailable' : countOk ? 'link counter is clean' : 'link counter is ' + JSON.stringify(countRaw),
+        });
+        checks.push({
+          name: 'error_log',
+          ok: ready && logInfo.ok,
+          detail: !ready ? 'storage unavailable' : logInfo.ok ? 'error log is clean' : logInfo.issues.join('; '),
+        });
+
+        var failed = checks
+          .filter(function (check) {
+            return !check.ok && check.name !== 'storage';
+          })
+          .map(function (check) {
+            return check.name + ': ' + check.detail;
+          });
+
+        return {
+          scope: 'browser',
+          version: version,
+          tests: { total: 0, passed: 0, failed: 0, skipped: 0, command: 'node --test (CLI only)' },
+          checks: checks,
+          ci: { status: 'unknown', workflows: [], detail: 'not available in the browser' },
+          errors: failed.concat(ready ? readErrors() : []).slice(0, 10),
+          deps: { missing: 0, outdated: 0, pinned: 0, total: 0 },
+          timestamp: nowIso(nowFn()),
+        };
+      }
+
+      function rules(observation) {
+        var checks = {};
+        ((observation && observation.checks) || []).forEach(function (check) {
+          if (check && check.name) checks[check.name] = check;
+        });
+        var storageOk = checks.storage && checks.storage.ok;
+        var out = [];
+        var add = function (kind, context, title, reason, base, expected) {
+          out.push({ kind: kind, context: context, title: title, reason: reason, base: base, expected: expected });
+        };
+
+        if (storageOk && checks.config_store && !checks.config_store.ok) {
+          add('fix_config', BROWSER_KEYS.config, 'Repair saved settings', checks.config_store.detail, 0.9, 'saved settings are clean');
+        }
+        if (storageOk && checks.memory_store && !checks.memory_store.ok) {
+          add('repair_agent_memory', BROWSER_KEYS.memory, 'Reset broken agent memory', checks.memory_store.detail, 0.85, 'agent memory is valid');
+        }
+        if (storageOk && checks.badge_store && !checks.badge_store.ok) {
+          add('fix_badge_pref', BROWSER_KEYS.badge, 'Fix badge setting', checks.badge_store.detail, 0.8, 'badge choice is clean');
+        }
+        if (storageOk && checks.count_store && !checks.count_store.ok) {
+          add('fix_lifetime_count', BROWSER_KEYS.count, 'Fix link counter', checks.count_store.detail, 0.7, 'link counter is clean');
+        }
+        if (storageOk && checks.error_log && !checks.error_log.ok) {
+          add('trim_error_log', BROWSER_KEYS.errors, 'Trim error log', checks.error_log.detail, 0.6, 'error log is clean');
+        }
+        return out;
+      }
+
+      function actions() {
+        var notReady = function () {
+          return { ok: false, changed: [], detail: 'localStorage is not available' };
+        };
+
+        return {
+          fix_config: function (candidate, actOptions) {
+            if (!storageReady()) return notReady();
+            var info = inspectConfigStore(storage, defaultConfig);
+            if (info.ok) return { ok: true, changed: [], detail: 'saved settings are already clean' };
+            var dryRun = Boolean(actOptions && actOptions.dryRun);
+            if (info.parsed) {
+              var clean = merge(defaultConfig, info.parsed);
+              if (dryRun) {
+                return { ok: true, changed: [BROWSER_KEYS.config], detail: 'dry run: would clean saved settings (' + info.issues.join('; ') + ')' };
+              }
+              if (!safeSet(storage, BROWSER_KEYS.config, JSON.stringify(clean))) {
+                return { ok: false, changed: [], detail: 'could not write saved settings' };
+              }
+              return { ok: true, changed: [BROWSER_KEYS.config], detail: 'cleaned saved settings (' + info.issues.join('; ') + ')' };
+            }
+            if (dryRun) {
+              return { ok: true, changed: [BROWSER_KEYS.config], detail: 'dry run: would remove broken saved settings' };
+            }
+            if (!safeRemove(storage, BROWSER_KEYS.config)) {
+              return { ok: false, changed: [], detail: 'could not remove broken saved settings' };
+            }
+            return { ok: true, changed: [BROWSER_KEYS.config], detail: 'removed broken saved settings; defaults apply' };
+          },
+
+          repair_agent_memory: function (candidate, actOptions) {
+            if (!storageReady()) return notReady();
+            if (inspectMemoryStore(storage).ok) return { ok: true, changed: [], detail: 'agent memory is already valid' };
+            if (actOptions && actOptions.dryRun) {
+              return { ok: true, changed: [BROWSER_KEYS.memory], detail: 'dry run: would reset broken agent memory' };
+            }
+            if (!safeRemove(storage, BROWSER_KEYS.memory)) {
+              return { ok: false, changed: [], detail: 'could not reset agent memory' };
+            }
+            return { ok: true, changed: [BROWSER_KEYS.memory], detail: 'reset broken agent memory' };
+          },
+
+          fix_badge_pref: function (candidate, actOptions) {
+            if (!storageReady()) return notReady();
+            var raw = safeGet(storage, BROWSER_KEYS.badge);
+            if (raw === null || raw === undefined || raw === '0' || raw === '1') {
+              return { ok: true, changed: [], detail: 'badge choice is already clean' };
+            }
+            var text = String(raw).trim().toLowerCase();
+            var next = '';
+            if (text === '1' || text === 'true' || text === 'yes' || text === 'on') next = '1';
+            else if (text === '0' || text === 'false' || text === 'no' || text === 'off') next = '0';
+            if (actOptions && actOptions.dryRun) {
+              return {
+                ok: true,
+                changed: [BROWSER_KEYS.badge],
+                detail: next ? 'dry run: would normalize badge choice to ' + next : 'dry run: would remove bad badge choice',
+              };
+            }
+            if (next) {
+              if (!safeSet(storage, BROWSER_KEYS.badge, next)) {
+                return { ok: false, changed: [], detail: 'could not write badge choice' };
+              }
+              return { ok: true, changed: [BROWSER_KEYS.badge], detail: 'normalized badge choice to ' + next };
+            }
+            if (!safeRemove(storage, BROWSER_KEYS.badge)) {
+              return { ok: false, changed: [], detail: 'could not remove bad badge choice' };
+            }
+            return { ok: true, changed: [BROWSER_KEYS.badge], detail: 'removed bad badge choice; badge shows by default' };
+          },
+
+          fix_lifetime_count: function (candidate, actOptions) {
+            if (!storageReady()) return notReady();
+            var raw = safeGet(storage, BROWSER_KEYS.count);
+            if (raw === null || raw === undefined || /^\d+$/.test(String(raw))) {
+              return { ok: true, changed: [], detail: 'link counter is already clean' };
+            }
+            var parsed = parseInt(String(raw), 10);
+            var next = Number.isFinite(parsed) && parsed > 0 ? String(parsed) : '0';
+            if (actOptions && actOptions.dryRun) {
+              return { ok: true, changed: [BROWSER_KEYS.count], detail: 'dry run: would reset link counter to ' + next };
+            }
+            if (!safeSet(storage, BROWSER_KEYS.count, next)) {
+              return { ok: false, changed: [], detail: 'could not write link counter' };
+            }
+            return { ok: true, changed: [BROWSER_KEYS.count], detail: 'reset link counter to ' + next };
+          },
+
+          trim_error_log: function (candidate, actOptions) {
+            if (!storageReady()) return notReady();
+            if (inspectErrorLog(storage).ok) return { ok: true, changed: [], detail: 'error log is already clean' };
+            var raw = safeGet(storage, BROWSER_KEYS.errors);
+            var list = [];
+            try {
+              var parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) {
+                list = parsed
+                  .filter(function (item) {
+                    return typeof item === 'string' || isObject(item);
+                  })
+                  .slice(-10);
+              }
+            } catch (err) {
+              list = [];
+            }
+            if (actOptions && actOptions.dryRun) {
+              return {
+                ok: true,
+                changed: [BROWSER_KEYS.errors],
+                detail: list.length ? 'dry run: would keep the last ' + list.length + ' error(s)' : 'dry run: would clear the broken error log',
+              };
+            }
+            if (!list.length) {
+              if (!safeRemove(storage, BROWSER_KEYS.errors)) {
+                return { ok: false, changed: [], detail: 'could not clear error log' };
+              }
+              return { ok: true, changed: [BROWSER_KEYS.errors], detail: 'cleared broken error log' };
+            }
+            if (!safeSet(storage, BROWSER_KEYS.errors, JSON.stringify(list))) {
+              return { ok: false, changed: [], detail: 'could not trim error log' };
+            }
+            return { ok: true, changed: [BROWSER_KEYS.errors], detail: 'kept the last ' + list.length + ' error(s)' };
+          },
+        };
+      }
+
+      return createAgent({
+        observe: observe,
+        rules: rules,
+        actions: actions(),
+        loadMemory: function () {
+          var raw = safeGet(storage, BROWSER_KEYS.memory);
+          if (!raw) return null;
+          try {
+            return JSON.parse(raw);
+          } catch (err) {
+            return null;
+          }
+        },
+        saveMemory: function (memory) {
+          if (!storageReady()) return;
+          safeSet(storage, BROWSER_KEYS.memory, JSON.stringify(memory));
+        },
+        now: nowFn,
+      });
+    }
+
+    return {
+      REPO: REPO,
+      MEMORY_VERSION: MEMORY_VERSION,
+      HISTORY_LIMIT: HISTORY_LIMIT,
+      BLOCK_AFTER_FAILURES: BLOCK_AFTER_FAILURES,
+      BROWSER_KEYS: BROWSER_KEYS,
+      createMemory: createMemory,
+      normalizeMemory: normalizeMemory,
+      rate: rate,
+      hitRate: hitRate,
+      isBlocked: isBlocked,
+      summarizeMemory: summarizeMemory,
+      formatReportLine: formatReportLine,
+      scoreCandidate: scoreCandidate,
+      rankCandidates: rankCandidates,
+      learn: learnMemory,
+      createAgent: createAgent,
+      createBrowserAgent: createBrowserAgent,
+    };
+  });
+  // <<< agent-core:end
+
+  /* ------------------------------------------------------------------ *
    *  Node test hook: stop before any browser-only code runs.
    * ------------------------------------------------------------------ */
   if (typeof module !== 'undefined' && module.exports && typeof window === 'undefined') {
+    const embeddedAgent = module.exports && typeof module.exports.createAgent === 'function' ? module.exports : null;
     module.exports = {
+      SCRIPT_VERSION,
       DEFAULT_CONFIG,
       MONETIZATION_TYPES,
       MONETIZATION_SEQUENCES,
@@ -520,8 +1406,104 @@
       getDestinationWaitMs,
       computeRemainingWait,
       formatCountdown,
+      AGENT_CORE: embeddedAgent,
     };
     return;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Repo agent runtime (browser side, light card in the panel)
+   * ------------------------------------------------------------------ */
+  const AGENT_CORE = typeof window !== 'undefined' && window.WorkinkBypassAgent ? window.WorkinkBypassAgent : null;
+  const ERROR_LOG_KEY = 'wi-bypass-errors';
+
+  let localAgent = null;
+  let lastAgentReport = null;
+  let badgeAgentLine = null;
+  let badgeAgentOrb = null;
+
+  function getStorage() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        return localStorage;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  function recordError(scope, err) {
+    try {
+      const storage = getStorage();
+      if (!storage) return;
+      let list = [];
+      try {
+        const parsed = JSON.parse(storage.getItem(ERROR_LOG_KEY) || '[]');
+        if (Array.isArray(parsed)) list = parsed;
+      } catch (parseErr) {
+        list = [];
+      }
+      const message = String((err && err.message) || err || 'unknown error').slice(0, 160);
+      list.push({ ts: new Date().toISOString(), scope: String(scope || 'script'), message: message });
+      if (list.length > 10) list = list.slice(list.length - 10);
+      storage.setItem(ERROR_LOG_KEY, JSON.stringify(list));
+    } catch (err) {}
+  }
+
+  function runLocalAgent() {
+    if (!localAgent && AGENT_CORE && typeof AGENT_CORE.createBrowserAgent === 'function') {
+      localAgent = AGENT_CORE.createBrowserAgent({
+        version: SCRIPT_VERSION,
+        storage: getStorage(),
+        defaultConfig: DEFAULT_CONFIG,
+        mergeConfig: mergeConfig,
+        now: () => new Date(),
+      });
+      try {
+        window.WorkinkBypassAgentRuntime = localAgent;
+      } catch (err) {}
+    }
+    if (!localAgent) return null;
+    try {
+      lastAgentReport = localAgent.run_cycle();
+    } catch (err) {
+      recordError('agent cycle', err);
+      log('agent cycle failed', err);
+    }
+    return lastAgentReport;
+  }
+
+  function updateAgentLine() {
+    if (!badgeAgentLine) return;
+    let line = 'agent: nothing to do · hit rate 0% (0/0) · 0 blocked';
+    let tone = '';
+    const report = lastAgentReport;
+    if (report && report.report_line) {
+      line = report.report_line;
+      const memory = report.memory || {};
+      if (memory.blocked_count > 0) tone = 'warn';
+      else if (memory.last && memory.last.ok) tone = 'ok';
+      else if (memory.last && !memory.last.ok) tone = 'warn';
+    } else if (localAgent) {
+      try {
+        const summary = localAgent.status();
+        const pct = Math.round(summary.hit_rate * 100);
+        line =
+          'agent: nothing to do · hit rate ' +
+          pct +
+          '% (' +
+          summary.wins +
+          '/' +
+          summary.tries +
+          ') · ' +
+          summary.blocked_count +
+          ' blocked';
+        if (summary.blocked_count > 0) tone = 'warn';
+        else if (summary.last && summary.last.ok) tone = 'ok';
+        else if (summary.last && !summary.last.ok) tone = 'warn';
+      } catch (err) {}
+    }
+    if (badgeAgentLine.textContent !== line) badgeAgentLine.textContent = line;
+    if (badgeAgentOrb) badgeAgentOrb.className = 'agent-orb' + (tone ? ' ' + tone : '');
   }
 
   /* ------------------------------------------------------------------ *
@@ -651,6 +1633,10 @@
     }).join('');
 
     return `
+      <div class="agent" title="Repo agent: local checks, one action, learns from the result">
+        <span class="agent-orb" aria-hidden="true"></span>
+        <span class="agent-line">agent: nothing to do · hit rate 0% (0/0) · 0 blocked</span>
+      </div>
       <div class="panel-head">
         <span class="panel-title">Controls</span>
         <span class="panel-sub">Saved on this browser</span>
@@ -678,6 +1664,7 @@
       input.value = String(Math.round((Number(CONFIG[key]) || 0) / scale));
     });
     if (badgeLifetime) badgeLifetime.textContent = 'Links bypassed: ' + readLifetimeCount();
+    updateAgentLine();
   }
 
   function applyPanelSettings() {
@@ -719,7 +1706,11 @@
       badgeGear.classList.toggle('active', open);
       badgeGear.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
-    if (open) syncSettingsPanel();
+    if (open) {
+      syncSettingsPanel();
+      runLocalAgent();
+      updateAgentLine();
+    }
   }
 
   function badgeAllowed() {
@@ -820,6 +1811,28 @@
           text-transform: uppercase; color: #cfc3ff;
         }
         .panel-sub { font-size: 10px; color: rgba(244, 244, 246, 0.5); }
+        .agent {
+          display: flex; align-items: center; gap: 8px;
+          margin-bottom: 10px; padding: 8px 10px;
+          border-radius: 12px;
+          background: linear-gradient(135deg, #ffffff 0%, #f3efff 100%);
+          border: 1px solid rgba(124, 92, 255, 0.32);
+          box-shadow: 0 6px 18px rgba(10, 6, 30, 0.28), inset 0 1px 0 #ffffff;
+          color: #1b1633;
+        }
+        .agent-orb {
+          flex: none; width: 11px; height: 11px; border-radius: 50%;
+          background: conic-gradient(from 210deg, #7c5cff, #ec4899, #f59e0b, #7c5cff);
+          box-shadow: inset 0 0 0 2.5px #ffffff, 0 0 0 2px rgba(124, 92, 255, 0.18);
+        }
+        .agent-orb.ok { background: conic-gradient(from 210deg, #16a34a, #34d399, #16a34a); }
+        .agent-orb.warn { background: conic-gradient(from 210deg, #d97706, #fbbf24, #d97706); }
+        .agent-line {
+          min-width: 0; font-weight: 650; font-size: 10px; line-height: 1.35;
+          color: #241d42; letter-spacing: 0.005em;
+          font-family: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+          overflow-wrap: anywhere;
+        }
         .rows { display: flex; flex-direction: column; gap: 2px; }
         .row {
           display: flex; align-items: center; justify-content: space-between;
@@ -901,6 +1914,8 @@
     badgeGear = root.querySelector('.gear');
     badgePanel = root.querySelector('.panel');
     badgeLifetime = root.querySelector('.lifetime');
+    badgeAgentLine = root.querySelector('.agent-line');
+    badgeAgentOrb = root.querySelector('.agent-orb');
     const hideBtn = root.querySelector('.hide');
     const resetBtn = root.querySelector('.reset');
 
@@ -935,6 +1950,7 @@
     updateCopyButton();
     updateGoButton();
     syncSettingsPanel();
+    updateAgentLine();
   }
 
   function removeBadge() {
@@ -948,6 +1964,8 @@
     badgeGear = null;
     badgePanel = null;
     badgeLifetime = null;
+    badgeAgentLine = null;
+    badgeAgentOrb = null;
   }
 
   function applyStatus() {
@@ -1050,6 +2068,7 @@
         return true;
       }
     } catch (err) {
+      recordError('clipboard', err);
       log('clipboard API failed', err);
     }
     try {
@@ -1063,6 +2082,7 @@
       area.remove();
       return Boolean(ok);
     } catch (err) {
+      recordError('copy fallback', err);
       log('copy fallback failed', err);
       return false;
     }
@@ -1117,6 +2137,7 @@
       log('->', type, payload);
       return true;
     } catch (err) {
+      recordError('websocket send', err);
       log('send failed', type, err);
       return false;
     }
@@ -1255,6 +2276,7 @@
       link.remove();
       return true;
     } catch (err) {
+      recordError('anchor navigation', err);
       log('anchor navigation failed', err);
       return false;
     }
@@ -1278,6 +2300,7 @@
           navigateDirectly(target);
         }
       } catch (err) {
+        recordError('direct navigation', err);
         log('direct navigation failed', err);
       }
 
@@ -1494,6 +2517,7 @@
           return nativeSend(filtered);
         };
       } catch (err) {
+        recordError('websocket send hook', err);
         log('websocket send hook failed', err);
       }
 
@@ -1546,6 +2570,7 @@
             },
           });
         } catch (err) {
+          recordError('onmessage hook', err);
           log('onmessage hook failed', err);
         }
 
@@ -1554,9 +2579,13 @@
             .then((text) => {
               if (text) onServerMessage(ws, text);
             })
-            .catch((err) => log('message read failed', err));
+            .catch((err) => {
+              recordError('message read', err);
+              log('message read failed', err);
+            });
         });
       } catch (err) {
+        recordError('websocket hook', err);
         log('websocket hook failed', err);
       }
 
@@ -1604,6 +2633,7 @@
         }
       };
     } catch (err) {
+      recordError('extension mock', err);
       log('browser extension mock failed', err);
     }
   }
@@ -1634,6 +2664,7 @@
     try {
       window.fetch = guardedFetch;
     } catch (err) {
+      recordError('fetch guard', err);
       log('fetch guard failed', err);
     }
   }
@@ -1838,6 +2869,7 @@
         location.replace(resolveDestination(data.destination));
       }
     } catch (err) {
+      recordError('click page', err);
       log('click page failed', err);
     }
   }
@@ -1868,6 +2900,8 @@
     installAutoClicker();
     installBadgeShortcut();
     whenDomReady(() => {
+      runLocalAgent();
+      updateAgentLine();
       setStatus('Waiting for link…', 'busy');
       updateBadgeStats();
       updateCopyButton();

@@ -2,6 +2,8 @@
 
 A userscript that skips the ad steps on work.ink and sends you straight to the destination.
 
+Current version: 1.3.0
+
 No popups. No "read this article". No "install this extension". You open the link, the script does the rest.
 
 ## Install
@@ -23,6 +25,7 @@ Updates come from this repo automatically (`@updateURL`).
 - **Blocks checks** — drops adblock, proxy, focus and bot packets (`c_adblocker_detected`, `c_monocle`, `c_env_check`, `c_focus_lost`, `c_bot_detected`). It sets `isAdblockEnabled` to false in the link info and returns a clean answer to the Stripe adblock check.
 - **Countdown and Go** — after the destination arrives, the badge shows a short countdown. Click **Go** (or press `Alt+Shift+G`) to skip the wait. `destinationDelay` sets the wait time.
 - **Controls panel** — click the sliders button in the badge to change options and delays right on the page. Changes are saved in localStorage. **Reset** puts everything back to the defaults.
+- **Repo agent line** — the top of the controls panel has a light card with the repo agent report: last action, hit rate and blocked count. It runs a small local check on the saved settings and fixes broken values.
 - **Step stats** — the badge shows how many steps were skipped (social and ads). Turn it off with `showStats: false`.
 - **Copy destination** — the badge has a **Copy** button that copies the decoded final link.
 - **Hide badge** — click **×** on the badge or press `Alt+Shift+B`. The choice is saved in localStorage. Press `Alt+Shift+B` again to show it.
@@ -90,6 +93,8 @@ Storage keys:
 - `wi-bypass-config` — saved settings from the controls panel.
 - `wi-bypass-badge-hidden` — badge visibility choice (`0` = shown, `1` = hidden).
 - `wi-bypass-count` — how many links you bypassed in total. It shows in the controls panel and the badge tooltip.
+- `wi-bypass-errors` — the last 10 script errors (time, scope, message). The repo agent trims it.
+- `wi-bypass-agent-memory` — the browser copy of the repo agent memory (same schema as `.agent/memory.json`).
 
 Shortcuts:
 
@@ -108,12 +113,45 @@ The script exposes its pure helpers for Node. Run the tests with:
 node --test
 ```
 
-The test file is `workink-bypass.test.js`. It covers the `duf` and `outgoing.work.ink` decoders, host detection, type detection, the step list builder, monetization events, config merge, stats, badge visibility, popup rules, packet filters, token confirm, frame text reading, destination wait and countdown helpers.
+Build the userscript agent block and the checksum file with `npm run build`. Check syntax, build freshness and tests in one step with `npm run check`.
+
+The test file is `workink-bypass.test.js`. It covers the `duf` and `outgoing.work.ink` decoders, host detection, type detection, the step list builder, monetization events, config merge, stats, badge visibility, popup rules, packet filters, token confirm, frame text reading, destination wait and countdown helpers, plus the repo agent loop, learning, memory, dry run, browser fixes and the real CLI cycle.
+
+## Repo agent
+
+This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.
+
+1. **OBSERVE** — reads real repo signals: version strings, build freshness, checksums, syntax, docs, `node --test` results, CI files and deps.
+2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`, where `rate` is the learned success rate of that action kind.
+3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, repair memory. A dry run and blocked actions are skipped.
+4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. An action that fails twice for the same context is blocked and skipped until a success clears it.
+
+```bash
+node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn
+node tools/agent-cli.mjs run --dry-run   # show the decision, change nothing
+node tools/agent-cli.mjs run --json      # machine-readable report
+node tools/agent-cli.mjs status          # hit rate, per-action stats, blocked list
+node tools/agent-cli.mjs reset-memory    # archive memory and start fresh
+```
+
+Memory file: `.agent/memory.json`. The userscript keeps its own copy of the same schema in localStorage (`wi-bypass-agent-memory`) for the settings panel line and exposes `window.WorkinkBypassAgent` in the page.
+
+Report line (same format everywhere):
+
+```text
+agent: Sync version strings · hit rate 100% (1/1) · 0 blocked
+```
 
 ## Files
 
-- `workink-bypass.user.js` — the userscript.
-- `workink-bypass.test.js` — Node tests for the helpers.
+- `workink-bypass.user.js` — the userscript (includes the built agent core).
+- `workink-bypass.test.js` — Node tests for the helpers, the agent and the CLI.
+- `src/agent.js` — pure repo agent core (OBSERVE, DECIDE, ACT, LEARN).
+- `tools/agent-cli.mjs` — Node CLI for the repo agent.
+- `tools/build.mjs` — builds the agent block in the userscript and `SHA256SUMS.txt`.
+- `.agent/memory.json` — repo agent memory.
+- `package.json` — version, scripts and build metadata.
+- `SHA256SUMS.txt` — checksum of `workink-bypass.user.js`.
 - `CHANGELOG.md` — release notes.
 - `LICENSE` — MIT.
 

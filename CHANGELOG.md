@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.0 — 2026-12-29
+
+### Added
+- Repo agent: a small autonomous agent with no LLM and no chat. It runs the same loop in every ezurinho repo: OBSERVE, DECIDE, ACT, LEARN. Core in `src/agent.js`, CLI in `tools/agent-cli.mjs`.
+- Agent memory in `.agent/memory.json`. Every action outcome is saved, wins raise the action rate, and an action that fails twice for the same context is blocked and skipped until a success clears it.
+- Agent checks: version consistency, build freshness, syntax, checksums, tests, README docs, README truth, English check and memory file.
+- Agent actions: sync version strings, rebuild the userscript agent core, refresh `SHA256SUMS.txt`, fix docs, fix README truth and repair memory.
+- CLI commands: `node tools/agent-cli.mjs run [--dry-run] [--json]`, `status [--json]` and `reset-memory`.
+- Light card at the top of the controls panel with the agent line: last decision, hit rate and blocked count. The userscript keeps its own agent memory in `wi-bypass-agent-memory`.
+- Error log in `wi-bypass-errors` (last 10 errors) so the panel agent can trim it and show it in its observation.
+- `window.WorkinkBypassAgent` (core) and `window.WorkinkBypassAgentRuntime` (browser agent instance) on link pages.
+- `package.json`, `tools/build.mjs` and `SHA256SUMS.txt`. `npm run build` updates the embedded agent core and the checksum, `npm run check` verifies syntax, build and tests.
+- 21 new tests for the agent loop, scoring, learning, blocks, memory, dry run, browser fixes and the real CLI cycle.
+
+### Changed
+- The userscript has a `SCRIPT_VERSION` constant, checked against `@version`, `package.json`, README and CHANGELOG by the repo agent.
+- README has a new "Repo agent" section and lists the new storage keys and files.
+
 ## 1.2.0 — 2026-12-29
 
 ### Added

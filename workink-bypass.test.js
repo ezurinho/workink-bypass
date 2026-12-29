@@ -2,8 +2,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const pkg = require('./package.json');
+const core = require('./src/agent.js');
 
 const scriptPath = path.join(__dirname, 'workink-bypass.user.js');
 const scriptSource = fs.readFileSync(scriptPath, 'utf8');
@@ -11,6 +17,7 @@ const readmeSource = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
 const changelogSource = fs.readFileSync(path.join(__dirname, 'CHANGELOG.md'), 'utf8');
 
 const {
+  SCRIPT_VERSION,
   DEFAULT_CONFIG,
   MONETIZATION_TYPES,
   FALLBACK_MONETIZATION_SEQUENCE,
@@ -37,6 +44,7 @@ const {
   getDestinationWaitMs,
   computeRemainingWait,
   formatCountdown,
+  AGENT_CORE,
 } = require('./workink-bypass.user.js');
 
 function makeDuf(url, urlSafe) {
@@ -55,8 +63,10 @@ function makeOutgoingToken(url) {
   return out.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-test('userscript header has version 1.2.0 and valid update URLs', () => {
-  assert.match(scriptSource, /@version\s+1\.2\.0/);
+test('userscript header has version ' + pkg.version + ' and valid update URLs', () => {
+  const versionPattern = pkg.version.replace(/\./g, '\\.');
+  assert.match(scriptSource, new RegExp('@version\\s+' + versionPattern));
+  assert.match(scriptSource, new RegExp("const SCRIPT_VERSION = '" + versionPattern + "';"));
   assert.match(
     scriptSource,
     /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ezurinho\/workink-bypass\/main\/workink-bypass\.user\.js/
@@ -94,14 +104,39 @@ test('DEFAULT_CONFIG has the expected options', () => {
   assert.ok(MONETIZATION_TYPES.includes('browserExtension2'));
 });
 
-test('docs cover the 1.2.0 options and release', () => {
-  assert.match(changelogSource, /## 1\.2\.0/);
+test('docs cover the ' + pkg.version + ' options and release', () => {
+  const versionPattern = pkg.version.replace(/\./g, '\\.');
+  assert.match(changelogSource, new RegExp('## ' + versionPattern));
+  assert.ok(readmeSource.includes('Current version: ' + pkg.version));
   for (const key of Object.keys(DEFAULT_CONFIG)) {
     assert.ok(readmeSource.includes(key + ':'), 'README config block missing ' + key);
   }
   assert.ok(readmeSource.includes('Alt+Shift+G'));
   assert.ok(readmeSource.includes('outgoing.work.ink'));
   assert.ok(readmeSource.includes('blockDetections'));
+  assert.ok(readmeSource.includes('## Repo agent'));
+  assert.ok(readmeSource.includes('.agent/memory.json'));
+  assert.ok(readmeSource.includes('node tools/agent-cli.mjs run'));
+});
+
+test('version is consistent across package.json, userscript, README and CHANGELOG', () => {
+  const header = /@version\s+(\S+)/.exec(scriptSource);
+  assert.equal(header[1], pkg.version);
+  assert.equal(SCRIPT_VERSION, pkg.version);
+  assert.ok(readmeSource.includes('Current version: ' + pkg.version));
+  assert.match(changelogSource, new RegExp('^## ' + pkg.version.replace(/\./g, '\\.') + ' ', 'm'));
+});
+
+test('SHA256SUMS.txt matches the userscript', () => {
+  const sums = fs
+    .readFileSync(path.join(__dirname, 'SHA256SUMS.txt'), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .trim()
+    .split('\n');
+  const line = sums.find((item) => item.endsWith('  workink-bypass.user.js'));
+  assert.ok(line, 'SHA256SUMS.txt has no userscript line');
+  const hash = crypto.createHash('sha256').update(scriptSource.replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+  assert.equal(line.split(/\s+/)[0], hash);
 });
 
 test('decodeDuf decodes a reversed base64 duf param', () => {
@@ -605,4 +640,535 @@ test('formatCountdown shows seconds and minutes', () => {
   assert.equal(formatCountdown(65000), '1m 05s');
   assert.equal(formatCountdown(-5), '0s');
   assert.equal(formatCountdown('bad'), '0s');
+});
+
+/* ------------------------------------------------------------------ *
+ *  Repo agent
+ * ------------------------------------------------------------------ */
+
+function fakeCandidate(kind, base, context) {
+  return {
+    kind,
+    context: context === undefined ? 'ctx' : context,
+    title: 'Fix ' + kind,
+    reason: 'test rule',
+    base,
+    expected: 'ok',
+  };
+}
+
+function fakeStorage(initial) {
+  const store = new Map(Object.entries(initial || {}));
+  return {
+    store,
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key) => {
+      store.delete(key);
+    },
+  };
+}
+
+test('embedded agent core matches src/agent.js', () => {
+  const coreSource = fs
+    .readFileSync(path.join(__dirname, 'src', 'agent.js'), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .trimEnd();
+  const lines = scriptSource.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex((line) => line.trim() === '// >>> agent-core:start');
+  const end = lines.findIndex((line, index) => index > start && line.trim() === '// <<< agent-core:end');
+  assert.ok(start > 0 && end > start, 'agent core markers missing in the userscript');
+  const body = lines
+    .slice(start + 1, end)
+    .filter((line) => !line.includes('Built from src/agent.js'))
+    .map((line) => (line.startsWith('  ') ? line.slice(2) : line))
+    .join('\n')
+    .trimEnd();
+  assert.equal(body, coreSource);
+});
+
+test('userscript exports the shared agent contract', () => {
+  assert.ok(AGENT_CORE, 'embedded agent core is missing');
+  for (const name of ['createAgent', 'createBrowserAgent', 'learn', 'rate', 'hitRate', 'summarizeMemory', 'formatReportLine']) {
+    assert.equal(typeof AGENT_CORE[name], 'function', 'missing AGENT_CORE.' + name);
+  }
+  const agent = AGENT_CORE.createAgent({
+    observe: () => ({ checks: [] }),
+    rules: () => [],
+    actions: {},
+    loadMemory: () => null,
+    saveMemory: () => {},
+  });
+  for (const name of ['observe', 'decide', 'act', 'learn', 'run_cycle', 'status']) {
+    assert.equal(typeof agent[name], 'function', 'missing agent.' + name);
+  }
+  assert.equal(AGENT_CORE.MEMORY_VERSION, 1);
+  assert.equal(AGENT_CORE.HISTORY_LIMIT, 200);
+  assert.equal(AGENT_CORE.BLOCK_AFTER_FAILURES, 2);
+});
+
+test('settings panel has the light repo agent line', () => {
+  assert.match(scriptSource, /class="agent"/);
+  assert.match(scriptSource, /class="agent-line">agent: nothing to do · hit rate 0% \(0\/0\) · 0 blocked</);
+  assert.match(scriptSource, /\.agent \{[\s\S]*?background: linear-gradient\(135deg, #ffffff 0%, #f3efff 100%\)/);
+  assert.match(scriptSource, /window\.WorkinkBypassAgentRuntime = localAgent/);
+  assert.match(scriptSource, /recordError\('websocket hook'/);
+});
+
+test('agent rate starts at 0.5 and scores use it', () => {
+  const memory = core.createMemory();
+  assert.equal(core.rate(memory, 'sync_version'), 0.5);
+  assert.equal(core.hitRate(memory), 0);
+  const ranked = core.rankCandidates(
+    [{ kind: 'sync_version', context: 'version', title: 'Sync', base: 0.8 }],
+    memory
+  );
+  assert.equal(ranked.length, 1);
+  assert.equal(ranked[0].score, 0.5);
+  assert.equal(ranked[0].base, 0.8);
+  assert.equal(ranked[0].expected, '');
+});
+
+test('agent rate rises after wins and the chosen candidate changes', () => {
+  let memory = core.createMemory();
+  const docs = { kind: 'fix_docs', context: 'docs', title: 'Fix docs', base: 0.8 };
+  const sums = { kind: 'refresh_checksums', context: 'SHA256SUMS.txt', title: 'Refresh sums', base: 0.75 };
+
+  const first = core.rankCandidates([docs, sums], memory);
+  assert.equal(first[0].kind, 'fix_docs');
+  assert.equal(first[0].score, 0.5);
+  assert.equal(first[1].score, 0.4688);
+
+  for (let i = 0; i < 3; i += 1) {
+    memory = core.learn(memory, sums, { ok: true, detail: 'refreshed' }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  memory = core.learn(memory, docs, { ok: false, detail: 'missing key' }, '2026-12-29T20:00:04Z');
+  assert.equal(core.rate(memory, 'refresh_checksums'), 0.8);
+  assert.equal(Math.round(core.rate(memory, 'fix_docs') * 10000) / 10000, 0.3333);
+
+  const second = core.rankCandidates([docs, sums], memory);
+  assert.equal(second[0].kind, 'refresh_checksums');
+  assert.ok(second[0].score > first[1].score);
+  assert.equal(second[0].score, 0.6375);
+});
+
+test('agent blocks an action after two failures for the same context and skips it', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('fix_docs', 0.9, 'docs');
+  memory = core.learn(memory, candidate, { ok: false, detail: 'still missing' }, '2026-12-29T20:00:00Z');
+  assert.equal(core.isBlocked(memory, candidate), false);
+  assert.equal(memory.blocked.length, 0);
+  memory = core.learn(memory, candidate, { ok: false, detail: 'still missing' }, '2026-12-29T20:00:01Z');
+  assert.equal(core.isBlocked(memory, candidate), true);
+  assert.equal(memory.blocked.length, 1);
+  assert.deepEqual(
+    { kind: memory.blocked[0].kind, context: memory.blocked[0].context, failures: memory.blocked[0].failures },
+    { kind: 'fix_docs', context: 'docs', failures: 2 }
+  );
+  assert.equal(core.isBlocked(memory, fakeCandidate('fix_docs', 0.9, 'other')), false);
+
+  let acted = 0;
+  let saved = memory;
+  const agent = core.createAgent({
+    observe: () => ({ checks: [] }),
+    rules: () => [candidate],
+    actions: {
+      fix_docs: () => {
+        acted += 1;
+        return { ok: true, changed: [], detail: 'x' };
+      },
+    },
+    loadMemory: () => saved,
+    saveMemory: (next) => {
+      saved = next;
+    },
+    now: () => '2026-12-29T20:00:02Z',
+  });
+  const report = agent.run_cycle();
+  assert.equal(acted, 0);
+  assert.equal(report.chosen, null);
+  assert.equal(report.skipped_blocked.length, 1);
+  assert.equal(report.report_line, 'agent: nothing to do · hit rate 0% (0/2) · 1 blocked');
+});
+
+test('a success clears a block and resets the failure streak', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.95, 'version');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:01Z');
+  assert.equal(core.isBlocked(memory, candidate), true);
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:02Z');
+  assert.equal(core.isBlocked(memory, candidate), false);
+  assert.equal(memory.blocked.length, 0);
+  const summary = core.summarizeMemory(memory);
+  assert.equal(summary.wins, 1);
+  assert.equal(summary.tries, 3);
+  assert.equal(summary.blocked_count, 0);
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:03Z');
+  assert.equal(core.isBlocked(memory, candidate), false);
+});
+
+test('agent history is capped at 200 entries', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.9, 'version');
+  for (let i = 0; i < 205; i += 1) {
+    memory = core.learn(memory, candidate, { ok: true, detail: 'ok ' + i });
+  }
+  assert.equal(memory.history.length, 200);
+  assert.equal(memory.history[0].detail, 'ok 5');
+  assert.equal(memory.stats.sync_version.tries, 205);
+  assert.equal(memory.stats.sync_version.wins, 205);
+});
+
+test('agent memory persists across runs with the same stats', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wi-agent-mem-'));
+  try {
+    const file = path.join(dir, 'memory.json');
+    const makeAgent = () =>
+      core.createAgent({
+        observe: () => ({ checks: [] }),
+        rules: () => [fakeCandidate('refresh_checksums', 0.8, 'SHA256SUMS.txt')],
+        actions: {
+          refresh_checksums: () => ({ ok: true, changed: ['SHA256SUMS.txt'], detail: 'refreshed' }),
+        },
+        loadMemory: () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null),
+        saveMemory: (memory) => fs.writeFileSync(file, JSON.stringify(memory)),
+        now: () => '2026-12-29T20:00:00Z',
+      });
+    const first = makeAgent().run_cycle();
+    assert.equal(first.result.ok, true);
+    const second = makeAgent().status();
+    assert.equal(second.wins, 1);
+    assert.equal(second.tries, 1);
+    assert.equal(second.hit_rate, 1);
+    assert.equal(second.per_kind.refresh_checksums.wins, 1);
+    assert.equal(second.last.kind, 'refresh_checksums');
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(onDisk.version, 1);
+    assert.equal(onDisk.stats.refresh_checksums.wins, 1);
+    assert.equal(onDisk.history.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dry run decides and reports without acting or learning', () => {
+  let acts = 0;
+  let saves = 0;
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.95, 'version');
+  const agent = core.createAgent({
+    observe: () => ({ checks: [{ name: 'version_consistency', ok: false, detail: 'mismatch' }] }),
+    rules: () => [candidate],
+    actions: {
+      sync_version: () => {
+        acts += 1;
+        return { ok: true, changed: ['README.md'], detail: 'synced' };
+      },
+    },
+    loadMemory: () => memory,
+    saveMemory: (next) => {
+      saves += 1;
+      memory = next;
+    },
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const report = agent.run_cycle({ dryRun: true });
+  assert.equal(acts, 0);
+  assert.equal(saves, 0);
+  assert.equal(memory.history.length, 0);
+  assert.equal(report.chosen.kind, 'sync_version');
+  assert.equal(report.result, null);
+  assert.equal(report.report_line, 'agent: Fix sync_version · hit rate 0% (0/0) · 0 blocked');
+  assert.equal(report.memory.tries, 0);
+});
+
+test('report line matches the shared format', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.95, 'version');
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:01Z');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:02Z');
+  assert.equal(
+    core.formatReportLine('Sync version strings', memory),
+    'agent: Sync version strings · hit rate 67% (2/3) · 0 blocked'
+  );
+  assert.equal(core.formatReportLine('', memory), 'agent: nothing to do · hit rate 67% (2/3) · 0 blocked');
+});
+
+test('normalizeMemory repairs odd data and keeps the schema', () => {
+  const memory = core.normalizeMemory({
+    version: 99,
+    stats: { fix_docs: { wins: 2, losses: '1', tries: 1, last: '2026-12-29T20:00:00Z' }, bad: null },
+    blocked: [
+      { kind: 'fix_docs', context: 'docs', failures: 1, since: 'x' },
+      { kind: 'fix_docs', context: 'docs', failures: 2, since: 'y' },
+      { kind: 'sync_version', context: 'version', failures: 2 },
+    ],
+    history: [{ ts: 't', kind: 'fix_docs', context: 'docs', score: 0.5, ok: false, detail: 'd' }, null, { kind: '' }],
+  });
+  assert.equal(memory.version, 1);
+  assert.deepEqual(memory.stats.fix_docs, { wins: 2, losses: 1, tries: 3, last: '2026-12-29T20:00:00Z' });
+  assert.deepEqual(memory.stats.bad, { wins: 0, losses: 0, tries: 0, last: null });
+  assert.equal(memory.blocked.length, 2);
+  assert.equal(memory.blocked[0].failures, 2);
+  assert.equal(memory.history.length, 1);
+  assert.equal(memory.history[0].kind, 'fix_docs');
+});
+
+test('browser agent fixes a broken config and learns from it', () => {
+  const storage = fakeStorage({ 'wi-bypass-config': '{not json' });
+  const makeAgent = () =>
+    AGENT_CORE.createBrowserAgent({
+      version: pkg.version,
+      storage,
+      defaultConfig: DEFAULT_CONFIG,
+      mergeConfig,
+      now: () => '2026-12-29T20:00:00Z',
+    });
+  const agent = makeAgent();
+  const report = agent.run_cycle();
+  assert.equal(report.chosen.kind, 'fix_config');
+  assert.equal(report.result.ok, true);
+  assert.equal(storage.store.has('wi-bypass-config'), false);
+  assert.equal(report.report_line, 'agent: Repair saved settings · hit rate 100% (1/1) · 0 blocked');
+  assert.ok(storage.store.has('wi-bypass-agent-memory'));
+  const again = makeAgent();
+  assert.equal(again.status().wins, 1);
+  const clean = again.run_cycle();
+  assert.equal(clean.chosen, null);
+  assert.equal(clean.report_line, 'agent: nothing to do · hit rate 100% (1/1) · 0 blocked');
+});
+
+test('browser agent cleans unknown config keys and bad values', () => {
+  const storage = fakeStorage({
+    'wi-bypass-config': JSON.stringify({ debug: true, bogus: 1, socialDelay: -5 }),
+    'wi-bypass-badge-hidden': 'yes',
+    'wi-bypass-count': '12abc',
+  });
+  const agent = AGENT_CORE.createBrowserAgent({
+    version: pkg.version,
+    storage,
+    defaultConfig: DEFAULT_CONFIG,
+    mergeConfig,
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const first = agent.run_cycle();
+  assert.equal(first.chosen.kind, 'fix_config');
+  assert.equal(first.result.ok, true);
+  const saved = JSON.parse(storage.store.get('wi-bypass-config'));
+  assert.equal(saved.debug, true);
+  assert.equal(saved.socialDelay, DEFAULT_CONFIG.socialDelay);
+  assert.equal('bogus' in saved, false);
+  const second = agent.run_cycle();
+  assert.equal(second.chosen.kind, 'fix_badge_pref');
+  assert.equal(storage.store.get('wi-bypass-badge-hidden'), '1');
+  const third = agent.run_cycle();
+  assert.equal(third.chosen.kind, 'fix_lifetime_count');
+  assert.equal(storage.store.get('wi-bypass-count'), '12');
+  const fourth = agent.run_cycle();
+  assert.equal(fourth.chosen, null);
+  const status = agent.status();
+  assert.equal(status.wins, 3);
+  assert.equal(status.tries, 3);
+});
+
+test('browser agent trims a long error log and resets broken memory', () => {
+  const errors = [];
+  for (let i = 0; i < 14; i += 1) errors.push({ ts: 't' + i, scope: 'hook', message: 'm' + i });
+  const storage = fakeStorage({
+    'wi-bypass-errors': JSON.stringify(errors),
+    'wi-bypass-agent-memory': '{"version":2,"stats":{}}',
+  });
+  const agent = AGENT_CORE.createBrowserAgent({
+    version: pkg.version,
+    storage,
+    defaultConfig: DEFAULT_CONFIG,
+    mergeConfig,
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const first = agent.run_cycle();
+  assert.equal(first.chosen.kind, 'repair_agent_memory');
+  const resetMemory = JSON.parse(storage.store.get('wi-bypass-agent-memory'));
+  assert.equal(resetMemory.version, 1);
+  assert.equal(resetMemory.history.length, 1);
+  const second = agent.run_cycle();
+  assert.equal(second.chosen.kind, 'trim_error_log');
+  const kept = JSON.parse(storage.store.get('wi-bypass-errors'));
+  assert.equal(kept.length, 10);
+  assert.equal(kept[0].message, 'm4');
+  const third = agent.run_cycle();
+  assert.equal(third.chosen, null);
+  const observation = agent.observe();
+  assert.equal(observation.scope, 'browser');
+  assert.equal(observation.errors.length, 10);
+  assert.equal(observation.checks.every((check) => check.ok), true);
+});
+
+test('browser agent reports storage problems without faking a fix', () => {
+  const agent = AGENT_CORE.createBrowserAgent({
+    version: pkg.version,
+    storage: null,
+    defaultConfig: DEFAULT_CONFIG,
+    mergeConfig,
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const report = agent.run_cycle();
+  assert.equal(report.chosen, null);
+  assert.equal(report.observation.checks[0].name, 'storage');
+  assert.equal(report.observation.checks[0].ok, false);
+  assert.equal(report.report_line, 'agent: nothing to do · hit rate 0% (0/0) · 0 blocked');
+});
+
+function copyRepoToTemp() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wi-agent-repo-'));
+  const items = [
+    'package.json',
+    'README.md',
+    'CHANGELOG.md',
+    'SHA256SUMS.txt',
+    'workink-bypass.user.js',
+    'LICENSE',
+    'src',
+    'tools',
+  ];
+  for (const item of items) {
+    fs.cpSync(path.join(__dirname, item), path.join(dir, item), { recursive: true });
+  }
+  fs.writeFileSync(
+    path.join(dir, 'workink-bypass.test.js'),
+    "const test = require('node:test');\ntest('temp ok', () => {});\n"
+  );
+  return dir;
+}
+
+function runCli(dir, args) {
+  return spawnSync(process.execPath, ['tools/agent-cli.mjs', ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+    shell: false,
+  });
+}
+
+test('real CLI dry run changes nothing and the real run fixes a version mismatch', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const pkgPath = path.join(dir, 'package.json');
+    const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkgJson.version = '1.3.1';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkgJson, null, 2) + '\n');
+    const before = {
+      script: fs.readFileSync(path.join(dir, 'workink-bypass.user.js'), 'utf8'),
+      readme: fs.readFileSync(path.join(dir, 'README.md'), 'utf8'),
+      changelog: fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8'),
+    };
+
+    const dry = runCli(dir, ['run', '--dry-run', '--json']);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryReport = JSON.parse(dry.stdout);
+    assert.equal(dryReport.dry_run, true);
+    assert.equal(dryReport.chosen.kind, 'sync_version');
+    assert.equal(dryReport.result, null);
+    assert.equal(
+      dryReport.report_line,
+      'agent: Sync version strings to 1.3.1 · hit rate 0% (0/0) · 0 blocked'
+    );
+    assert.equal(fs.readFileSync(path.join(dir, 'workink-bypass.user.js'), 'utf8'), before.script);
+    assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), before.readme);
+    assert.equal(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8'), before.changelog);
+    assert.equal(fs.existsSync(path.join(dir, '.agent', 'memory.json')), false);
+
+    const real = runCli(dir, ['run', '--json']);
+    assert.equal(real.status, 0, real.stderr);
+    const report = JSON.parse(real.stdout);
+    assert.equal(report.chosen.kind, 'sync_version');
+    assert.equal(report.result.ok, true);
+    assert.equal(report.memory.wins, 1);
+    assert.equal(report.memory.tries, 1);
+    assert.equal(report.report_line, 'agent: Sync version strings to 1.3.1 · hit rate 100% (1/1) · 0 blocked');
+    const memory = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8'));
+    assert.equal(memory.version, 1);
+    assert.equal(memory.stats.sync_version.wins, 1);
+    assert.equal(memory.stats.sync_version.tries, 1);
+    assert.equal(memory.history.length, 1);
+    const script = fs.readFileSync(path.join(dir, 'workink-bypass.user.js'), 'utf8');
+    assert.match(script, /@version\s+1\.3\.1/);
+    assert.match(script, /const SCRIPT_VERSION = '1\.3\.1';/);
+    assert.ok(fs.readFileSync(path.join(dir, 'README.md'), 'utf8').includes('Current version: 1.3.1'));
+    assert.match(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8'), /^## 1\.3\.1 — /m);
+
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'refresh_checksums');
+    assert.equal(second.result.ok, true);
+    assert.equal(second.memory.wins, 2);
+    assert.equal(second.memory.tries, 2);
+
+    const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(third.chosen, null);
+    assert.equal(third.report_line, 'agent: nothing to do · hit rate 100% (2/2) · 0 blocked');
+
+    const status = JSON.parse(runCli(dir, ['status', '--json']).stdout);
+    assert.equal(status.wins, 2);
+    assert.equal(status.tries, 2);
+    assert.equal(status.per_kind.sync_version.wins, 1);
+    assert.equal(status.per_kind.refresh_checksums.wins, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI blocks an action after two failures and skips it', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const readmePath = path.join(dir, 'README.md');
+    const readme = fs.readFileSync(readmePath, 'utf8');
+    fs.writeFileSync(readmePath, readme.replace(/^\s*skipSocials: true,[^\n]*\n/m, ''));
+
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'fix_docs');
+    assert.equal(first.result.ok, false);
+    assert.equal(first.memory.wins, 0);
+    assert.equal(first.memory.tries, 1);
+    assert.equal(first.memory.blocked_count, 0);
+
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'fix_docs');
+    assert.equal(second.result.ok, false);
+    assert.equal(second.memory.blocked_count, 1);
+    assert.equal(second.memory.blocked[0].kind, 'fix_docs');
+    assert.equal(second.memory.blocked[0].failures, 2);
+
+    const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(third.chosen, null);
+    assert.equal(third.skipped_blocked.length, 1);
+    assert.equal(third.skipped_blocked[0].kind, 'fix_docs');
+    assert.equal(third.report_line, 'agent: nothing to do · hit rate 0% (0/2) · 1 blocked');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI reset-memory archives the old memory and starts fresh', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const pkgPath = path.join(dir, 'package.json');
+    const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkgJson.version = '1.3.1';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkgJson, null, 2) + '\n');
+    const run = runCli(dir, ['run']);
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(fs.existsSync(path.join(dir, '.agent', 'memory.json')));
+    const reset = runCli(dir, ['reset-memory']);
+    assert.equal(reset.status, 0, reset.stderr);
+    const files = fs.readdirSync(path.join(dir, '.agent'));
+    assert.ok(files.some((name) => name.startsWith('memory.archive-')));
+    const fresh = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8'));
+    assert.deepEqual(fresh, { version: 1, stats: {}, blocked: [], history: [] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
