@@ -19,12 +19,17 @@ Updates come from this repo automatically (`@updateURL`).
 ## What it does
 
 - **Skips the social steps** — follows / joins are marked as done.
-- **Skips the ad steps** — read articles, browser extension, Opera GX, Norton, PDF editor, Better Deals and more.
+- **Skips the ad steps** — read articles, browser extension, Opera GX, Norton, external articles, PDF editor, Better Deals and more. Unknown offer types get the full offer sequence.
+- **Step stats** — the badge shows how many steps were skipped (social and ads). Turn it off with `showStats: false`.
+- **Copy destination** — the badge has a **Copy** button that copies the decoded final link.
+- **Hide badge** — click **×** on the badge or press `Alt+Shift+B`. The choice is saved in localStorage. Press `Alt+Shift+B` again to show it.
+- **Retries** — if the destination arrives before the page is ready, or the final button is not there yet, the script waits and tries again a few times, then goes straight to the link.
 - **Blocks popups** — `workink.click` and `pass.work.ink` tabs never open.
 - **Hides the paywall / sign in modal** — it stops covering the page.
 - **Clicks the final button** — "Proceed to destination" gets clicked for you.
 - **Decodes the destination** — work.ink hides the real link in a `duf` param (reversed base64). The script decodes it and goes there.
-- **Status badge** — a small pill in the corner shows what is happening. Click it to hide it.
+- **Status badge** — a small pill in the corner shows what is happening.
+- **Debug logs** — set `debug: true` to see every WebSocket packet and step in the console.
 
 ## How it works
 
@@ -42,8 +47,8 @@ work.ink talks to its server over a WebSocket (`wss://work.ink/_api/v2/ws`) with
 | `s_link_destination` | server → client | the final URL (maybe with `duf`) |
 
 The script wraps `window.WebSocket` at `document-start`, so it sees every packet the page gets.
-When the captcha passes, it sends the social and monetization events itself instead of waiting for you to click through the ads.
-When the destination arrives, it decodes `duf` and navigates.
+When the captcha passes, it builds a step list from `CONFIG` and the link info: social steps first, then ad steps, each with a small delay.
+When the destination arrives, it decodes `duf` and clicks the final button if it is there. If the page is not ready or the button is missing, it retries with small delays and then goes to the link directly.
 
 The captcha is **not** faked. The page solves it normally (Cloudflare Turnstile / reCAPTCHA). The script only skips the steps after it.
 
@@ -53,24 +58,47 @@ Open the script in your userscript manager and edit `CONFIG` at the top:
 
 ```js
 const CONFIG = {
-  skipSocials: true,        // auto-complete the "follow / join" steps
-  skipMonetization: true,   // auto-complete the ad / task steps
-  blockPopups: true,        // block workink.click and pass.work.ink tabs
-  hidePaywall: true,        // hide the work.ink paywall modal
-  autoClick: true,          // click the final "Proceed to destination" button
-  showBadge: true,          // small status pill in the corner
-  socialDelay: 1200,        // ms between social steps
-  monetizationDelay: 400,   // ms between monetization steps
-  destinationDelay: 20000,  // ms to wait before clicking "Proceed to destination"
-  debug: false,             // log every WebSocket packet to the console
+  skipSocials: true,          // auto-complete the "follow / join" steps
+  skipMonetization: true,     // auto-complete the ad / task steps
+  blockPopups: true,          // block workink.click and pass.work.ink tabs
+  hidePaywall: true,          // hide the work.ink paywall modal
+  autoClick: true,            // click the final "Proceed to destination" button
+  showBadge: true,            // show the status pill by default
+  showStats: true,            // show the skipped step count in the badge
+  socialDelay: 1200,          // ms between social steps
+  monetizationDelay: 400,     // ms between monetization steps
+  destinationDelay: 20000,    // ms to wait before clicking "Proceed to destination"
+  destinationRetries: 4,      // retries when the page is not ready or the final button is missing
+  destinationRetryDelay: 800, // ms between destination retries
+  debug: false,               // log WebSocket packets and steps to the console
 };
 ```
 
+You can also override settings without editing the script:
+
+- Before the page loads: `window.WORKINK_BYPASS_CONFIG = { debug: true }`
+- Or in localStorage: `localStorage.setItem('wi-bypass-config', '{"debug":true}')`
+
+The badge hidden choice is saved in localStorage under `wi-bypass-badge-hidden`.
+`showBadge` sets the default when nothing is saved.
+
 Turn `debug: true` and open the browser console if something does not work.
+
+## Tests
+
+The script exposes its pure helpers for Node. Run the tests with:
+
+```bash
+node --test
+```
+
+The test file is `workink-bypass.test.js`. It covers the `duf` decoder, type detection, the step list builder, monetization events, config merge, stats and badge visibility.
 
 ## Files
 
 - `workink-bypass.user.js` — the userscript.
+- `workink-bypass.test.js` — Node tests for the helpers.
+- `CHANGELOG.md` — release notes.
 - `LICENSE` — MIT.
 
 ## Notes
