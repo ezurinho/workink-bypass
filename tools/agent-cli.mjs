@@ -35,6 +35,8 @@ const TEST_FILE = 'workink-bypass.test.js';
 const README_FILE = 'README.md';
 const CHANGELOG_FILE = 'CHANGELOG.md';
 const SUMS_FILE = 'SHA256SUMS.txt';
+const RESEARCH_DIR = 'docs/research';
+const RESEARCH_INDEX = 'docs/research/README.md';
 const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/ezurinho/workink-bypass/main/' + SCRIPT_NAME;
 const CANONICAL_MATCHES = [
   '*://work.ink/*',
@@ -56,10 +58,10 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, userscript header, CI files and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, write round notes or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked and cooled down for 30 minutes (doubling up to 24 hours) before a retry.',
+  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, userscript header, CI files and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. A failure streak lowers the score by 15% until a success resets it.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, write round notes, update the research docs index, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes.',
   '',
   '```bash',
   'node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn',
@@ -563,6 +565,36 @@ function roundNotesFile(version) {
   return 'docs/research/round-' + (version || '0.0.0') + '.md';
 }
 
+function compareVersions(a, b) {
+  const pa = String(a || '').split('.').map(Number);
+  const pb = String(b || '').split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function versionFromRoundFile(name) {
+  const m = /^round-(\d+\.\d+\.\d+)\.md$/.exec(name);
+  return m ? m[1] : '';
+}
+
+function listRoundNoteFiles() {
+  let names = [];
+  try {
+    names = fs.readdirSync(path.join(ROOT, RESEARCH_DIR));
+  } catch (err) {
+    return [];
+  }
+  return names.filter((name) => versionFromRoundFile(name));
+}
+
+function roundNoteDate(rel) {
+  const m = /^#\s+Round\s+\d+\.\d+\.\d+\s+—\s+(\d{4}-\d{2}-\d{2})/m.exec(readText(rel));
+  return m ? m[1] : '';
+}
+
 function checkDocsRoundNotes(version) {
   const rel = roundNotesFile(version);
   const file = path.join(ROOT, rel);
@@ -573,12 +605,121 @@ function checkDocsRoundNotes(version) {
     issues.push('missing "# Round ' + (version || '?') + '" heading');
   }
   if (!/^##\s+Changes\s*$/m.test(text)) issues.push('missing "## Changes" section');
+  if (!/^##\s+Learning\s*$/m.test(text)) issues.push('missing "## Learning" section');
   if (!/^##\s+Agent\s*$/m.test(text)) issues.push('missing "## Agent" section');
   if (version && !text.includes(version)) issues.push('missing version ' + version);
   return {
     name: 'docs_round_notes',
     ok: issues.length === 0,
     detail: issues.length ? joinIssues(issues) : rel + ' has round ' + version + ' notes',
+  };
+}
+
+function checkDocsIndex(version) {
+  const file = path.join(ROOT, RESEARCH_INDEX);
+  if (!fs.existsSync(file)) return { name: 'docs_index', ok: false, detail: RESEARCH_INDEX + ' is missing' };
+  const text = toLf(fs.readFileSync(file, 'utf8'));
+  const issues = [];
+  if (!/^#\s+Round notes\s*$/m.test(text)) issues.push('missing "# Round notes" heading');
+  const currentName = version ? 'round-' + version + '.md' : '';
+  const files = listRoundNoteFiles().sort((a, b) => compareVersions(versionFromRoundFile(a), versionFromRoundFile(b)));
+  files.forEach((name) => {
+    if (name === currentName) return;
+    if (!text.includes('](' + name + ')')) issues.push('missing link to ' + name);
+  });
+  if (currentName && !text.includes('](' + currentName + ')')) issues.push('missing link to ' + currentName);
+  const linkRe = /\]\((round-\d+\.\d+\.\d+\.md)\)/g;
+  const seen = new Set();
+  let m;
+  while ((m = linkRe.exec(text))) {
+    if (seen.has(m[1])) continue;
+    seen.add(m[1]);
+    if (!fs.existsSync(path.join(ROOT, RESEARCH_DIR, m[1]))) issues.push('link points to missing ' + m[1]);
+  }
+  if (!files.length) issues.push('no round notes found');
+  return {
+    name: 'docs_index',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : RESEARCH_INDEX + ' lists ' + files.length + ' round note(s)',
+  };
+}
+
+function parseFilesSection(readme) {
+  const text = toLf(readme);
+  const heading = /^##\s+Files\s*$/m.exec(text);
+  if (!heading) return { found: false, entries: [], start: -1, end: -1 };
+  const start = heading.index;
+  const rest = text.slice(start + heading[0].length);
+  const next = rest.search(/\n##\s+/);
+  const end = next >= 0 ? start + heading[0].length + next : text.length;
+  const body = text.slice(start + heading[0].length, end);
+  const entries = [];
+  body.split('\n').forEach((line) => {
+    const m = /^\s*-\s+`([^`]+)`\s*[—–:-]\s*(.+?)\s*$/.exec(line);
+    if (m) entries.push({ path: m[1], description: m[2] });
+  });
+  return { found: true, entries, start, end };
+}
+
+function requiredRepoFiles(version) {
+  const fixed = [
+    SCRIPT_NAME,
+    TEST_FILE,
+    CORE_FILE,
+    'tools/agent-cli.mjs',
+    'tools/build.mjs',
+    MEMORY_FILE,
+    RESEARCH_INDEX,
+    roundNotesFile(version),
+    'package.json',
+    SUMS_FILE,
+    CHANGELOG_FILE,
+    'LICENSE',
+  ];
+  return fixed.filter((rel) => fs.existsSync(path.join(ROOT, rel)));
+}
+
+function defaultFileDescription(rel) {
+  const known = {
+    [SCRIPT_NAME]: 'the userscript (includes the built agent core).',
+    [TEST_FILE]: 'Node tests for the helpers, the agent and the CLI.',
+    [CORE_FILE]: 'pure repo agent core (OBSERVE, DECIDE, ACT, LEARN).',
+    'tools/agent-cli.mjs': 'Node CLI for the repo agent.',
+    'tools/build.mjs': 'builds the agent block in the userscript and `SHA256SUMS.txt`.',
+    [MEMORY_FILE]: 'repo agent memory.',
+    [RESEARCH_INDEX]: 'index of round notes.',
+    'package.json': 'version, scripts and build metadata.',
+    [SUMS_FILE]: 'checksum of `' + SCRIPT_NAME + '`.',
+    [CHANGELOG_FILE]: 'release notes.',
+    LICENSE: 'MIT.',
+  };
+  if (known[rel]) return known[rel];
+  if (/^docs\/research\/round-\d+\.\d+\.\d+\.md$/.test(rel)) {
+    return 'round notes for this version, written by the repo agent.';
+  }
+  return 'repo file.';
+}
+
+function checkDocsFilesList(version) {
+  const parsed = parseFilesSection(readText(README_FILE));
+  if (!parsed.found) return { name: 'docs_files_list', ok: false, detail: 'README is missing the ## Files section' };
+  const issues = [];
+  const byPath = {};
+  parsed.entries.forEach((entry) => {
+    byPath[entry.path] = entry.description;
+  });
+  const required = requiredRepoFiles(version);
+  required.forEach((rel) => {
+    if (!Object.prototype.hasOwnProperty.call(byPath, rel)) issues.push('missing file entry ' + rel);
+    else if (!byPath[rel]) issues.push('empty description for ' + rel);
+  });
+  parsed.entries.forEach((entry) => {
+    if (!fs.existsSync(path.join(ROOT, entry.path))) issues.push('entry points to missing file ' + entry.path);
+  });
+  return {
+    name: 'docs_files_list',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : 'README Files section lists ' + required.length + ' files',
   };
 }
 
@@ -782,6 +923,8 @@ function observe() {
   checks.push(checkDocsReadme(readme, versions.package, defaultConfig));
   checks.push(checkDocsChangelog(changelog, versions.package));
   checks.push(checkDocsRoundNotes(versions.package));
+  checks.push(checkDocsIndex(versions.package));
+  checks.push(checkDocsFilesList(versions.package));
   checks.push(checkReadmeTruth(readme, defaultConfig, scriptSource));
   checks.push(checkUserscriptHeader(scriptSource));
   checks.push(
@@ -927,6 +1070,35 @@ function rules(observation) {
       checks.docs_round_notes.detail,
       0.45,
       roundNotesFile(observation && observation.version) + ' has round notes'
+    );
+  }
+
+  const roundNotesOk = Boolean(checks.docs_round_notes && checks.docs_round_notes.ok);
+  if (checks.docs_index && !checks.docs_index.ok && roundNotesOk) {
+    add(
+      'update_research_index',
+      RESEARCH_INDEX,
+      'Update research docs index',
+      checks.docs_index.detail,
+      0.43,
+      RESEARCH_INDEX + ' links every round note'
+    );
+  }
+
+  if (
+    checks.docs_files_list &&
+    !checks.docs_files_list.ok &&
+    roundNotesOk &&
+    checks.docs_index &&
+    checks.docs_index.ok
+  ) {
+    add(
+      'fix_files_list',
+      README_FILE,
+      'Sync README Files list',
+      checks.docs_files_list.detail,
+      0.41,
+      'README Files section lists every repo file'
     );
   }
 
@@ -1211,6 +1383,75 @@ const actions = {
     );
     lines.push('- Tests: ' + (Number(tests.passed) || 0) + '/' + (Number(tests.total) || 0) + ' passed');
     lines.push('');
+    lines.push('## Learning');
+    lines.push(
+      '- Learned rate: blends the kind Laplace rate, the context Laplace rate and a recency-weighted rate (EMA, alpha ' +
+        core.RECENCY_ALPHA +
+        '). A failure streak lowers the score by ' +
+        Math.round((1 - core.STREAK_PENALTY) * 100) +
+        '% until a success resets it.'
+    );
+    lines.push(
+      '- Hit rate: ' +
+        Math.round(summary.hit_rate * 100) +
+        '% (' +
+        summary.wins +
+        '/' +
+        summary.tries +
+        '), recent ' +
+        Math.round(summary.recent_hit_rate * 100) +
+        '% (' +
+        summary.recent_wins +
+        '/' +
+        summary.recent_tries +
+        ') over the last ' +
+        core.RECENT_HISTORY_WINDOW +
+        ' outcomes.'
+    );
+    const kinds = Object.keys(summary.per_kind);
+    if (kinds.length) {
+      kinds.forEach((kind) => {
+        const stat = summary.per_kind[kind];
+        lines.push(
+          '- ' +
+            kind +
+            ': rate ' +
+            stat.rate.toFixed(3) +
+            ', recent ' +
+            stat.recent.toFixed(3) +
+            ', confidence ' +
+            Math.round(stat.confidence * 100) +
+            '%, streak ' +
+            stat.streak +
+            ' (' +
+            stat.wins +
+            ' wins, ' +
+            stat.losses +
+            ' losses).'
+        );
+      });
+    } else {
+      lines.push('- No outcomes recorded yet. Every action starts at rate 0.5.');
+    }
+    if (summary.blocked_count) {
+      summary.blocked.forEach((entry) => {
+        lines.push(
+          '- Blocked: ' +
+            entry.kind +
+            ' [' +
+            entry.context +
+            '] after ' +
+            entry.failures +
+            ' failures' +
+            (entry.retry_after ? ', retry after ' + entry.retry_after : '') +
+            (entry.detail ? ' — ' + entry.detail : '') +
+            '.'
+        );
+      });
+    } else {
+      lines.push('- Blocked: none.');
+    }
+    lines.push('');
     lines.push('## Agent');
     lines.push('```text');
     lines.push(core.formatReportLine('Write round notes', memory));
@@ -1240,6 +1481,89 @@ const actions = {
       ok: true,
       changed: [rel],
       detail: 'wrote ' + rel + ' with ' + changes.length + ' change note(s)',
+    };
+  },
+
+  update_research_index(candidate, options = {}) {
+    const version = readVersions(readText(SCRIPT_NAME), readText(README_FILE), readText(CHANGELOG_FILE)).package;
+    const files = listRoundNoteFiles().sort((a, b) =>
+      compareVersions(versionFromRoundFile(b), versionFromRoundFile(a))
+    );
+    if (!files.length) return { ok: false, changed: [], detail: 'no round notes to index' };
+    const lines = [
+      '# Round notes',
+      '',
+      'Notes for each Work.ink Bypass round. Written by the repo agent from the changelog and the real checks.',
+      '',
+    ];
+    files.forEach((name) => {
+      const ver = versionFromRoundFile(name);
+      const date = roundNoteDate(RESEARCH_DIR + '/' + name);
+      lines.push('- [Round ' + ver + '](' + name + ')' + (date ? ' — ' + date : ''));
+    });
+    lines.push('');
+    const next = lines.join('\n');
+    const current = readTextOr(RESEARCH_INDEX, null);
+    if (current === next) return { ok: true, changed: [], detail: RESEARCH_INDEX + ' is already current' };
+    if (options.dryRun) {
+      return {
+        ok: true,
+        changed: [RESEARCH_INDEX],
+        detail: 'dry run: would write ' + RESEARCH_INDEX + ' with ' + files.length + ' round note(s)',
+      };
+    }
+    fs.mkdirSync(path.join(ROOT, RESEARCH_DIR), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, RESEARCH_INDEX), next);
+    const check = checkDocsIndex(version);
+    if (!check.ok) {
+      return { ok: false, changed: [RESEARCH_INDEX], detail: 'wrote ' + RESEARCH_INDEX + ' but the check failed: ' + check.detail };
+    }
+    return {
+      ok: true,
+      changed: [RESEARCH_INDEX],
+      detail: 'wrote ' + RESEARCH_INDEX + ' with ' + files.length + ' round note(s)',
+    };
+  },
+
+  fix_files_list(candidate, options = {}) {
+    const version = readVersions(readText(SCRIPT_NAME), readText(README_FILE), readText(CHANGELOG_FILE)).package;
+    const readme = readText(README_FILE);
+    const parsed = parseFilesSection(readme);
+    if (!parsed.found) return { ok: false, changed: [], detail: 'README is missing the ## Files section' };
+    const existing = {};
+    parsed.entries.forEach((entry) => {
+      if (entry.description) existing[entry.path] = entry.description;
+    });
+    const required = requiredRepoFiles(version);
+    const lines = ['## Files', ''];
+    required.forEach((rel) => {
+      lines.push('- `' + rel + '` — ' + (existing[rel] || defaultFileDescription(rel)));
+    });
+    const section = lines.join('\n') + '\n';
+    const text = toLf(readme);
+    let next;
+    if (parsed.end < text.length) {
+      next = text.slice(0, parsed.start) + section + text.slice(parsed.end).replace(/^\n+/, '\n');
+    } else {
+      next = text.slice(0, parsed.start) + section;
+    }
+    if (next === text) return { ok: true, changed: [], detail: 'README Files section is already current' };
+    if (options.dryRun) {
+      return {
+        ok: true,
+        changed: [README_FILE],
+        detail: 'dry run: would sync README Files section (' + required.length + ' files)',
+      };
+    }
+    writeIfChanged(README_FILE, next);
+    const check = checkDocsFilesList(version);
+    if (!check.ok) {
+      return { ok: false, changed: [README_FILE], detail: 'updated README Files section but the check failed: ' + check.detail };
+    }
+    return {
+      ok: true,
+      changed: [README_FILE],
+      detail: 'synced README Files section with ' + required.length + ' file(s)',
     };
   },
 
@@ -1364,6 +1688,7 @@ function main(argv) {
           report.chosen.base +
           ', learned ' +
           Number(report.chosen.learned_rate || 0).toFixed(3) +
+          (report.chosen.streak ? ', streak ' + report.chosen.streak : '') +
           (report.chosen.retry ? ', cooldown retry' : '') +
           ') — ' +
           report.chosen.reason
@@ -1401,6 +1726,12 @@ function main(argv) {
         summary.wins +
         '/' +
         summary.tries +
+        ') · recent ' +
+        Math.round((summary.recent_hit_rate || 0) * 100) +
+        '% (' +
+        summary.recent_wins +
+        '/' +
+        summary.recent_tries +
         ') · ' +
         summary.blocked_count +
         ' blocked · ' +
@@ -1465,7 +1796,8 @@ function main(argv) {
             entry.failures +
             ' failures since ' +
             (entry.since || '?') +
-            (entry.retry_after ? ', retry after ' + entry.retry_after : '')
+            (entry.retry_after ? ', retry after ' + entry.retry_after : '') +
+            (entry.detail ? ' — ' + entry.detail : '')
         );
       });
     } else {

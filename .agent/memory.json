@@ -10,11 +10,11 @@
       "streak": 0
     },
     "rebuild_userscript": {
-      "wins": 1,
+      "wins": 2,
       "losses": 0,
-      "tries": 1,
-      "last": "2026-12-29T20:11:41.504Z",
-      "ema": 0.6667,
+      "tries": 2,
+      "last": "2026-12-30T16:20:54.121Z",
+      "ema": 0.7834,
       "streak": 0
     },
     "refresh_checksums": {
@@ -26,10 +26,26 @@
       "streak": 0
     },
     "write_round_notes": {
+      "wins": 2,
+      "losses": 0,
+      "tries": 2,
+      "last": "2026-12-30T16:21:03.304Z",
+      "ema": 0.7888,
+      "streak": 0
+    },
+    "update_research_index": {
       "wins": 1,
       "losses": 0,
       "tries": 1,
-      "last": "2026-12-29T22:09:30.391Z",
+      "last": "2026-12-30T16:21:55.649Z",
+      "ema": 0.675,
+      "streak": 0
+    },
+    "fix_files_list": {
+      "wins": 1,
+      "losses": 0,
+      "tries": 1,
+      "last": "2026-12-30T16:22:08.368Z",
       "ema": 0.675,
       "streak": 0
     }
@@ -67,6 +83,38 @@
       "score": 0.2813,
       "ok": true,
       "detail": "wrote docs/research/round-1.4.0.md with 13 change note(s)"
+    },
+    {
+      "ts": "2026-12-30T16:20:54.121Z",
+      "kind": "rebuild_userscript",
+      "context": "workink-bypass.user.js",
+      "score": 0.675,
+      "ok": true,
+      "detail": "rebuilt workink-bypass.user.js, SHA256SUMS.txt"
+    },
+    {
+      "ts": "2026-12-30T16:21:03.304Z",
+      "kind": "write_round_notes",
+      "context": "docs/research/round-1.5.0.md",
+      "score": 0.3218,
+      "ok": true,
+      "detail": "wrote docs/research/round-1.5.0.md with 10 change note(s)"
+    },
+    {
+      "ts": "2026-12-30T16:21:55.649Z",
+      "kind": "update_research_index",
+      "context": "docs/research/README.md",
+      "score": 0.2688,
+      "ok": true,
+      "detail": "wrote docs/research/README.md with 2 round note(s)"
+    },
+    {
+      "ts": "2026-12-30T16:22:08.368Z",
+      "kind": "fix_files_list",
+      "context": "README.md",
+      "score": 0.2563,
+      "ok": true,
+      "detail": "synced README Files section with 12 file(s)"
     }
   ],
   "contexts": {
@@ -82,11 +130,11 @@
     },
     "rebuild_userscript": {
       "workink-bypass.user.js": {
-        "wins": 1,
+        "wins": 2,
         "losses": 0,
-        "tries": 1,
-        "last": "2026-12-29T20:11:41.504Z",
-        "ema": 0.675,
+        "tries": 2,
+        "last": "2026-12-30T16:20:54.121Z",
+        "ema": 0.7888,
         "streak": 0
       }
     },
@@ -108,32 +156,60 @@
         "last": "2026-12-29T22:09:30.391Z",
         "ema": 0.675,
         "streak": 0
+      },
+      "docs/research/round-1.5.0.md": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-30T16:21:03.304Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    },
+    "update_research_index": {
+      "docs/research/README.md": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-30T16:21:55.649Z",
+        "ema": 0.675,
+        "streak": 0
+      }
+    },
+    "fix_files_list": {
+      "README.md": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-30T16:22:08.368Z",
+        "ema": 0.675,
+        "streak": 0
       }
     }
   },
-  "cycles": 3,
+  "cycles": 9,
   "last_observation": {
-    "ts": "2026-12-29T22:09:42.279Z",
-    "version": "1.4.0",
-    "checks_ok": 14,
-    "checks_total": 14,
+    "ts": "2026-12-30T16:23:32.990Z",
+    "version": "1.5.0",
+    "checks_ok": 16,
+    "checks_total": 16,
     "failed": [],
     "tests": {
-      "passed": 83,
-      "total": 83,
+      "passed": 88,
+      "total": 88,
       "failed": 0
     },
     "action": null,
     "ok": null
   },
   "last_tests": {
-    "fingerprint": "74ad64005879c387b66996ed87589f055eedfec0c90d616386d15346721c5dd7",
+    "fingerprint": "9788f674b2782f9cf5ec276b63718782377917249f9ffbb8ea71c901806eeeb1",
     "result": {
-      "total": 83,
-      "passed": 83,
+      "total": 88,
+      "passed": 88,
       "failed": 0,
       "skipped": 0,
-      "command": "node --test (cached)",
+      "command": "node --test",
       "failed_names": []
     }
   }

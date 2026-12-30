@@ -701,6 +701,8 @@ test('userscript exports the shared agent contract', () => {
     'effectiveRate',
     'confidence',
     'hitRate',
+    'recentHitRate',
+    'streakOf',
     'isBlocked',
     'isCooledDown',
     'cooldownMs',
@@ -726,6 +728,8 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.COOLDOWN_MAX_MS, 24 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.RECENCY_ALPHA, 0.35);
   assert.equal(AGENT_CORE.CONFIDENCE_PRIOR, 4);
+  assert.equal(AGENT_CORE.STREAK_PENALTY, 0.85);
+  assert.equal(AGENT_CORE.RECENT_HISTORY_WINDOW, 20);
 });
 
 test('settings panel has the light repo agent line', () => {
@@ -1133,6 +1137,73 @@ test('agent records every cycle in memory and dry run keeps it untouched', () =>
   assert.equal(real.report_line, 'agent: nothing to do · hit rate 0% (0/0) · 0 blocked');
 });
 
+test('agent failure streak lowers the score until a success resets it', () => {
+  let memory = core.createMemory();
+  const top = fakeCandidate('fix_docs', 0.9, 'docs');
+  const other = fakeCandidate('refresh_checksums', 0.82, 'SHA256SUMS.txt');
+  const fresh = core.rankCandidates([top, other], memory);
+  assert.equal(fresh[0].kind, 'fix_docs');
+  assert.equal(fresh[0].caution, false);
+  assert.equal(fresh[0].streak, 0);
+
+  memory = core.learn(memory, top, { ok: false, detail: 'missing key' }, '2026-12-29T20:00:00Z');
+  assert.equal(core.streakOf(memory, 'fix_docs', 'docs'), 1);
+  const cautious = core.rankCandidates([top, other], memory);
+  const docs = cautious.find((item) => item.kind === 'fix_docs');
+  assert.equal(docs.caution, true);
+  assert.equal(docs.streak, 1);
+  assert.equal(docs.score, Math.round(core.scoreCandidate(0.9, docs.learned_rate) * 0.85 * 10000) / 10000);
+  assert.equal(cautious[0].kind, 'refresh_checksums');
+  assert.ok(cautious[0].score > docs.score);
+
+  memory = core.learn(memory, top, { ok: true, detail: 'fixed' }, '2026-12-29T20:00:01Z');
+  assert.equal(core.streakOf(memory, 'fix_docs', 'docs'), 0);
+  const recovered = core.rankCandidates([top, other], memory);
+  assert.equal(recovered[0].kind, 'fix_docs');
+  assert.equal(recovered[0].caution, false);
+  assert.equal(recovered[0].score, core.scoreCandidate(0.9, recovered[0].learned_rate));
+});
+
+test('agent recent hit rate uses the newest 20 outcomes', () => {
+  let memory = core.createMemory();
+  assert.equal(core.recentHitRate(memory), 0);
+  const candidate = fakeCandidate('sync_version', 0.9, 'version');
+  for (let i = 0; i < 20; i += 1) {
+    memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:00Z');
+  }
+  for (let i = 0; i < 10; i += 1) {
+    memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:01Z');
+  }
+  const summary = core.summarizeMemory(memory);
+  assert.equal(summary.hit_rate, 0.6667);
+  assert.equal(summary.recent_hit_rate, 0.5);
+  assert.equal(summary.recent_wins, 10);
+  assert.equal(summary.recent_tries, 20);
+  assert.equal(core.recentHitRate(memory), 0.5);
+  assert.equal(core.recentHitRate(memory, 5), 0);
+});
+
+test('agent blocked entries keep the last failure detail', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('fix_docs', 0.9, 'docs');
+  memory = core.learn(memory, candidate, { ok: false, detail: 'first problem' }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, candidate, { ok: false, detail: 'still missing key' }, '2026-12-29T20:00:01Z');
+  assert.equal(memory.blocked[0].detail, 'still missing key');
+  const summary = core.summarizeMemory(memory);
+  assert.equal(summary.blocked[0].detail, 'still missing key');
+  const reloaded = core.normalizeMemory(JSON.parse(JSON.stringify(memory)));
+  assert.equal(reloaded.blocked[0].detail, 'still missing key');
+  memory = core.learn(memory, candidate, { ok: true, detail: 'fixed' }, '2026-12-29T20:00:02Z');
+  assert.equal(memory.blocked.length, 0);
+  const legacy = core.normalizeMemory({
+    version: 1,
+    stats: {},
+    blocked: [{ kind: 'fix_docs', context: 'docs', failures: 2, since: '2026-12-29T20:00:00Z' }],
+    history: [],
+  });
+  assert.equal(legacy.blocked[0].detail, '');
+});
+
 test('normalizeMemory keeps new learning fields and rebuilds contexts from history', () => {
   const old = core.normalizeMemory({
     version: 1,
@@ -1377,26 +1448,53 @@ test('real CLI dry run changes nothing and the real run fixes a version mismatch
     assert.match(note, /^## Agent$/m);
 
     const fourth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(fourth.chosen, null);
+    assert.equal(fourth.chosen.kind, 'update_research_index');
+    assert.equal(fourth.result.ok, true);
+    assert.equal(fourth.memory.wins, 4);
+    assert.equal(fourth.memory.tries, 4);
     assert.equal(fourth.observation.tests.cached, true);
-    assert.equal(fourth.report_line, 'agent: nothing to do · hit rate 100% (3/3) · 0 blocked');
-    assert.equal(fourth.memory.cycles, 4);
-    assert.equal(fourth.memory.last_observation.action, null);
+    assert.equal(fourth.report_line, 'agent: Update research docs index · hit rate 100% (4/4) · 0 blocked');
+    const indexText = fs.readFileSync(path.join(dir, 'docs', 'research', 'README.md'), 'utf8');
+    assert.match(indexText, /^# Round notes$/m);
+    assert.match(indexText, /- \[Round 1\.3\.1\]\(round-1\.3\.1\.md\) — \d{4}-\d{2}-\d{2}/);
+
+    const fifth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fifth.chosen.kind, 'fix_files_list');
+    assert.equal(fifth.result.ok, true);
+    assert.equal(fifth.memory.wins, 5);
+    assert.equal(fifth.memory.tries, 5);
+    assert.equal(fifth.observation.tests.cached, true);
+    assert.equal(fifth.report_line, 'agent: Sync README Files list · hit rate 100% (5/5) · 0 blocked');
+    const readmeFixed = fs.readFileSync(path.join(dir, 'README.md'), 'utf8');
+    assert.match(readmeFixed, /- `docs\/research\/README\.md` — index of round notes\./);
+    assert.match(readmeFixed, /- `docs\/research\/round-1\.3\.1\.md` — round notes for this version, written by the repo agent\./);
+
+    const sixth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(sixth.chosen, null);
+    assert.equal(sixth.observation.tests.cached, false);
+    assert.equal(sixth.report_line, 'agent: nothing to do · hit rate 100% (5/5) · 0 blocked');
+    assert.equal(sixth.memory.cycles, 6);
+    assert.equal(sixth.memory.last_observation.action, null);
 
     const memoryOnDisk = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8'));
-    assert.equal(memoryOnDisk.cycles, 4);
+    assert.equal(memoryOnDisk.cycles, 6);
     assert.equal(memoryOnDisk.contexts.sync_version.version.wins, 1);
     assert.equal(memoryOnDisk.stats.write_round_notes.streak, 0);
     assert.equal(typeof memoryOnDisk.last_tests.fingerprint, 'string');
     assert.equal(memoryOnDisk.last_observation.checks_total > 0, true);
 
     const status = JSON.parse(runCli(dir, ['status', '--json']).stdout);
-    assert.equal(status.wins, 3);
-    assert.equal(status.tries, 3);
-    assert.equal(status.cycles, 4);
+    assert.equal(status.wins, 5);
+    assert.equal(status.tries, 5);
+    assert.equal(status.cycles, 6);
+    assert.equal(status.recent_hit_rate, 1);
+    assert.equal(status.recent_wins, 5);
+    assert.equal(status.recent_tries, 5);
     assert.equal(status.per_kind.sync_version.wins, 1);
     assert.equal(status.per_kind.refresh_checksums.wins, 1);
     assert.equal(status.per_kind.write_round_notes.wins, 1);
+    assert.equal(status.per_kind.update_research_index.wins, 1);
+    assert.equal(status.per_kind.fix_files_list.wins, 1);
     assert.equal(status.per_kind.write_round_notes.confidence, 0.2);
     assert.equal(status.per_kind.sync_version.contexts.version.wins, 1);
   } finally {
@@ -1424,10 +1522,11 @@ test('real CLI blocks an action after two failures and skips it', () => {
     assert.equal(second.memory.blocked_count, 1);
     assert.equal(second.memory.blocked[0].kind, 'fix_docs');
     assert.equal(second.memory.blocked[0].failures, 2);
+    assert.match(second.memory.blocked[0].detail, /missing config key skipSocials/);
 
     const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     assert.equal(third.chosen.kind, 'write_round_notes');
-    assert.equal(third.explored, true);
+    assert.equal(third.explored, false);
     assert.equal(third.result.ok, true);
     assert.equal(third.skipped_blocked.length, 1);
     assert.equal(third.skipped_blocked[0].kind, 'fix_docs');
@@ -1437,10 +1536,22 @@ test('real CLI blocks an action after two failures and skips it', () => {
     assert.equal(third.report_line, 'agent: Write round notes for ' + pkg.version + ' · hit rate 33% (1/3) · 1 blocked');
 
     const fourth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(fourth.chosen, null);
+    assert.equal(fourth.chosen.kind, 'update_research_index');
+    assert.equal(fourth.explored, true);
+    assert.equal(fourth.result.ok, true);
     assert.equal(fourth.skipped_blocked.length, 1);
     assert.equal(fourth.skipped_blocked[0].kind, 'fix_docs');
-    assert.equal(fourth.report_line, 'agent: nothing to do · hit rate 33% (1/3) · 1 blocked');
+    assert.equal(fourth.memory.blocked_count, 1);
+    assert.equal(fourth.memory.wins, 2);
+    assert.equal(fourth.memory.tries, 4);
+
+    const fifth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fifth.chosen, null);
+    assert.equal(fifth.skipped_blocked.length, 1);
+    assert.equal(fifth.skipped_blocked[0].kind, 'fix_docs');
+    assert.equal(fifth.report_line, 'agent: nothing to do · hit rate 50% (2/4) · 1 blocked');
+    const blockedOnDisk = JSON.parse(fs.readFileSync(path.join(dir, '.agent', 'memory.json'), 'utf8')).blocked;
+    assert.match(blockedOnDisk[0].detail, /missing config key skipSocials/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1524,20 +1635,123 @@ test('real CLI writes round notes and leaves a broken note for a human', () => {
     const text = fs.readFileSync(notePath, 'utf8');
     assert.match(text, new RegExp('^# Round ' + pkg.version.replace(/\./g, '\\.') + ' — ', 'm'));
     assert.match(text, /^## Changes$/m);
+    assert.match(text, /^## Learning$/m);
     assert.match(text, /^## Agent$/m);
     assert.match(text, /agent: Write round notes · hit rate 0% \(0\/0\) · 0 blocked/);
     assert.match(text, /- Tests: 1\/1 passed/);
+    assert.match(text, /- No outcomes recorded yet\. Every action starts at rate 0\.5\./);
 
     const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(second.chosen, null);
+    assert.equal(second.chosen.kind, 'update_research_index');
+    assert.equal(second.result.ok, true);
     assert.equal(second.memory.cycles, 2);
 
-    fs.writeFileSync(notePath, '# Round ' + pkg.version + '\n\nNo sections here.\n');
     const third = JSON.parse(runCli(dir, ['run', '--json']).stdout);
-    assert.equal(third.chosen.kind, 'write_round_notes');
-    assert.equal(third.result.ok, false);
-    assert.match(third.result.detail, /edit it by hand/);
+    assert.equal(third.chosen, null);
+    assert.equal(third.memory.cycles, 3);
+
+    fs.writeFileSync(notePath, '# Round ' + pkg.version + '\n\nNo sections here.\n');
+    const fourth = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fourth.chosen.kind, 'write_round_notes');
+    assert.equal(fourth.result.ok, false);
+    assert.match(fourth.result.detail, /edit it by hand/);
     assert.equal(fs.readFileSync(notePath, 'utf8'), '# Round ' + pkg.version + '\n\nNo sections here.\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI writes the research docs index and repairs a broken one', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const indexPath = path.join(dir, 'docs', 'research', 'README.md');
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'write_round_notes');
+    assert.equal(fs.existsSync(indexPath), false);
+    const indexCheck = first.observation.checks.find((check) => check.name === 'docs_index');
+    assert.equal(indexCheck.ok, false);
+
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'update_research_index');
+    assert.equal(second.result.ok, true);
+    assert.equal(second.result.changed.includes('docs/research/README.md'), true);
+    const text = fs.readFileSync(indexPath, 'utf8');
+    assert.match(text, /^# Round notes$/m);
+    assert.match(
+      text,
+      new RegExp(
+        '- \\[Round ' +
+          pkg.version.replace(/\./g, '\\.') +
+          '\\]\\(round-' +
+          pkg.version.replace(/\./g, '\\.') +
+          '\\.md\\) — \\d{4}-\\d{2}-\\d{2}'
+      )
+    );
+
+    const clean = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(clean.chosen, null);
+    assert.equal(clean.observation.checks.every((check) => check.ok), true);
+
+    const broken = text.replace(/^- \[Round .*$/m, '');
+    fs.writeFileSync(indexPath, broken);
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'update_research_index');
+    assert.equal(dry.result, null);
+    assert.equal(fs.readFileSync(indexPath, 'utf8'), broken);
+
+    const fixed = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fixed.chosen.kind, 'update_research_index');
+    assert.equal(fixed.result.ok, true);
+    assert.equal(fs.readFileSync(indexPath, 'utf8'), text);
+    const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(after.chosen, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI syncs the README Files list with the repo files', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const readmePath = path.join(dir, 'README.md');
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'write_round_notes');
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'update_research_index');
+
+    const readme = fs.readFileSync(readmePath, 'utf8');
+    const broken = readme
+      .replace(/^- `LICENSE` — .*\n/m, '')
+      .replace(/^## Files$/m, '## Files\n\n- `docs/research/round-0.0.1.md` — ghost note.');
+    assert.notEqual(broken, readme);
+    fs.writeFileSync(readmePath, broken);
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'fix_files_list');
+    assert.equal(dry.result, null);
+    const filesCheck = dry.observation.checks.find((check) => check.name === 'docs_files_list');
+    assert.equal(filesCheck.ok, false);
+    assert.match(filesCheck.detail, /missing file entry LICENSE/);
+    assert.match(filesCheck.detail, /entry points to missing file docs\/research\/round-0\.0\.1\.md/);
+    assert.equal(fs.readFileSync(readmePath, 'utf8'), broken);
+
+    const fixed = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(fixed.chosen.kind, 'fix_files_list');
+    assert.equal(fixed.result.ok, true);
+    assert.equal(fixed.result.changed.includes('README.md'), true);
+    const next = fs.readFileSync(readmePath, 'utf8');
+    assert.match(next, /- `LICENSE` — MIT\./);
+    assert.match(next, /- `docs\/research\/README\.md` — index of round notes\./);
+    assert.match(
+      next,
+      new RegExp('- `docs/research/round-' + pkg.version.replace(/\./g, '\\.') + '\\.md` — round notes for this version')
+    );
+    assert.equal(next.includes('round-0.0.1.md'), false);
+    assert.match(next, /^## Notes$/m);
+
+    const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(after.chosen, null);
+    assert.equal(after.observation.checks.every((check) => check.ok), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

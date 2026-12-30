@@ -27,6 +27,8 @@
   var RECENCY_WEIGHT = 0.4;
   var CONFIDENCE_PRIOR = 4;
   var EXPLORE_PENALTY = 0.5;
+  var STREAK_PENALTY = 0.85;
+  var RECENT_HISTORY_WINDOW = 20;
 
   var BROWSER_KEYS = {
     config: 'wi-bypass-config',
@@ -230,12 +232,21 @@
         var since = typeof entry.since === 'string' && entry.since ? entry.since : null;
         var retryAfter = typeof entry.retry_after === 'string' && entry.retry_after ? entry.retry_after : null;
         if (!retryAfter && since) retryAfter = retryAfterIso(since, failures);
+        var blockedDetail = typeof entry.detail === 'string' ? entry.detail.slice(0, 300) : '';
         if (existing) {
           existing.failures = Math.max(existing.failures, failures);
           existing.since = existing.since || since;
           existing.retry_after = existing.retry_after || retryAfter;
+          existing.detail = existing.detail || blockedDetail;
         } else {
-          mem.blocked.push({ kind: entry.kind, context: context, failures: failures, since: since, retry_after: retryAfter });
+          mem.blocked.push({
+            kind: entry.kind,
+            context: context,
+            failures: failures,
+            since: since,
+            retry_after: retryAfter,
+            detail: blockedDetail,
+          });
         }
       });
     }
@@ -338,6 +349,32 @@
     return tries > 0 ? wins / tries : 0;
   }
 
+  function recentOutcomes(memory, windowSize) {
+    var history = memory && Array.isArray(memory.history) ? memory.history : [];
+    var size = toCount(windowSize) || RECENT_HISTORY_WINDOW;
+    var slice = history.slice(-size);
+    var wins = 0;
+    slice.forEach(function (item) {
+      if (item && item.ok) wins += 1;
+    });
+    return { wins: wins, tries: slice.length };
+  }
+
+  function recentHitRate(memory, windowSize) {
+    var out = recentOutcomes(memory, windowSize);
+    return out.tries > 0 ? round4(out.wins / out.tries) : 0;
+  }
+
+  function streakOf(memory, kind, context) {
+    var stats = memory && isObject(memory.stats) ? memory.stats : {};
+    var stat = stats[kind];
+    var kindStreak = stat ? toCount(stat.streak) : 0;
+    var map = memory && isObject(memory.contexts) && isObject(memory.contexts[kind]) ? memory.contexts[kind] : null;
+    var ctxStat = map ? map[contextOf({ context: context })] : null;
+    var ctxStreak = ctxStat ? toCount(ctxStat.streak) : 0;
+    return Math.max(kindStreak, ctxStreak);
+  }
+
   function isBlocked(memory, candidate, now) {
     if (!candidate) return false;
     var kind = String(candidate.kind || '');
@@ -419,13 +456,18 @@
           failures: entry.failures,
           since: entry.since || null,
           retry_after: entry.retry_after || null,
+          detail: entry.detail || '',
         };
       });
+    var recent = recentOutcomes(mem);
 
     return {
       hit_rate: tries > 0 ? round4(wins / tries) : 0,
       wins: wins,
       tries: tries,
+      recent_hit_rate: recent.tries > 0 ? round4(recent.wins / recent.tries) : 0,
+      recent_wins: recent.wins,
+      recent_tries: recent.tries,
       per_kind: perKind,
       blocked: blocked,
       blocked_count: blocked.length,
@@ -476,7 +518,9 @@
         var base = clamp01(item.base);
         var learned = effectiveRate(mem, kind, context);
         var retry = isCooledDown(mem, { kind: kind, context: context }, now);
+        var streak = streakOf(mem, kind, context);
         var score = scoreCandidate(base, learned);
+        if (streak > 0) score = round4(score * STREAK_PENALTY);
         if (retry) score = round4(score * EXPLORE_PENALTY);
         return {
           id: String(item.id || kind + ':' + context),
@@ -488,6 +532,8 @@
           score: score,
           learned_rate: round4(learned),
           confidence: round4(confidence(mem, kind)),
+          streak: streak,
+          caution: streak > 0,
           retry: retry,
           expected: String(item.expected || ''),
         };
@@ -558,6 +604,7 @@
           existing.failures = failures;
           existing.since = since;
           existing.retry_after = retryAfter;
+          existing.detail = detail.slice(0, 300);
         } else {
           mem.blocked.push({
             kind: kind,
@@ -565,6 +612,7 @@
             failures: failures,
             since: since,
             retry_after: retryAfter,
+            detail: detail.slice(0, 300),
           });
         }
       }
@@ -1170,6 +1218,8 @@
     COOLDOWN_MAX_MS: COOLDOWN_MAX_MS,
     RECENCY_ALPHA: RECENCY_ALPHA,
     CONFIDENCE_PRIOR: CONFIDENCE_PRIOR,
+    STREAK_PENALTY: STREAK_PENALTY,
+    RECENT_HISTORY_WINDOW: RECENT_HISTORY_WINDOW,
     BROWSER_KEYS: BROWSER_KEYS,
     createMemory: createMemory,
     normalizeMemory: normalizeMemory,
@@ -1179,6 +1229,8 @@
     effectiveRate: effectiveRate,
     confidence: confidence,
     hitRate: hitRate,
+    recentHitRate: recentHitRate,
+    streakOf: streakOf,
     isBlocked: isBlocked,
     isCooledDown: isCooledDown,
     cooldownMs: cooldownMs,
