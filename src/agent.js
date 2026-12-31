@@ -36,6 +36,7 @@
   var RECENT_HISTORY_WINDOW = 20;
   var STALE_AFTER_MS = 12 * 60 * 60 * 1000;
   var STALE_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
+  var CONTEXT_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 
   var BROWSER_KEYS = {
     config: 'wi-bypass-config',
@@ -342,6 +343,19 @@
     return Math.pow(0.5, (age - STALE_AFTER_MS) / STALE_HALF_LIFE_MS);
   }
 
+  function contextAgeMs(stat, now) {
+    var lastMs = parseTime(stat && stat.last);
+    var nowMs = parseTime(now);
+    if (!Number.isFinite(lastMs) || !Number.isFinite(nowMs)) return 0;
+    return Math.max(0, nowMs - lastMs);
+  }
+
+  function isContextStale(stat, now, maxAgeMs) {
+    if (!stat || !stat.last) return false;
+    var limit = Number.isFinite(Number(maxAgeMs)) ? Number(maxAgeMs) : CONTEXT_MAX_AGE_MS;
+    return contextAgeMs(stat, now) > limit;
+  }
+
   function staleFactor(memory, kind, now) {
     var stats = memory && isObject(memory.stats) ? memory.stats : {};
     var stat = stats[kind];
@@ -398,6 +412,15 @@
     var stat = stats[kind];
     var tries = stat ? toCount(stat.tries) : 0;
     return tries / (tries + CONFIDENCE_PRIOR);
+  }
+
+  function trendOf(rateValue, recentValue) {
+    var r = Number(rateValue);
+    var n = Number(recentValue);
+    if (!Number.isFinite(r) || !Number.isFinite(n)) return 'flat';
+    if (n > r + 0.02) return 'up';
+    if (n < r - 0.02) return 'down';
+    return 'flat';
   }
 
   function hitRate(memory) {
@@ -549,12 +572,28 @@
     return { kinds: kinds, contexts: contexts };
   }
 
+  function lastFailuresFromHistory(history) {
+    var kinds = {};
+    var contexts = {};
+    (Array.isArray(history) ? history : []).forEach(function (item) {
+      if (!item || !item.kind || item.ok) return;
+      var kind = item.kind;
+      var context = contextOf(item);
+      var info = { ts: item.ts || '', context: context, detail: item.detail || '' };
+      kinds[kind] = info;
+      if (!isObject(contexts[kind])) contexts[kind] = {};
+      contexts[kind][context] = info;
+    });
+    return { kinds: kinds, contexts: contexts };
+  }
+
   function summarizeMemory(memory) {
     var mem = normalizeMemory(memory);
     var perKind = {};
     var wins = 0;
     var tries = 0;
     var winStreaks = winStreaksFromHistory(mem.history);
+    var lastFailures = lastFailuresFromHistory(mem.history);
 
     Object.keys(mem.stats)
       .sort()
@@ -563,6 +602,8 @@
         wins += stat.wins;
         tries += stat.tries;
         var entry = summarizeStat(stat, rate(mem, kind), recentRate(mem, kind), confidence(mem, kind), winStreaks.kinds[kind]);
+        entry.trend = trendOf(entry.rate, entry.recent);
+        entry.last_failure = lastFailures.kinds[kind] || null;
         var contexts = {};
         var map = isObject(mem.contexts) && isObject(mem.contexts[kind]) ? mem.contexts[kind] : {};
         Object.keys(map)
@@ -578,6 +619,9 @@
               contextStreaks
             );
             contexts[context].weight = round4(contextWeight(mem, kind, context));
+            contexts[context].trend = trendOf(contexts[context].rate, contexts[context].recent);
+            contexts[context].last_failure =
+              (lastFailures.contexts[kind] && lastFailures.contexts[kind][context]) || null;
           });
         entry.contexts = contexts;
         perKind[kind] = entry;
@@ -681,6 +725,7 @@
           score: score,
           learned_rate: round4(learned),
           confidence: round4(confidence(mem, kind)),
+          momentum: round4(winBoost),
           streak: streak,
           caution: streak > 0,
           stale: stale,
@@ -1393,6 +1438,7 @@
     RECENT_HISTORY_WINDOW: RECENT_HISTORY_WINDOW,
     STALE_AFTER_MS: STALE_AFTER_MS,
     STALE_HALF_LIFE_MS: STALE_HALF_LIFE_MS,
+    CONTEXT_MAX_AGE_MS: CONTEXT_MAX_AGE_MS,
     CONTEXT_WEIGHT: CONTEXT_WEIGHT,
     CONTEXT_RECENCY_WEIGHT: CONTEXT_RECENCY_WEIGHT,
     CONTEXT_RECENCY_MIN_TRIES: CONTEXT_RECENCY_MIN_TRIES,
@@ -1407,8 +1453,11 @@
     contextWeight: contextWeight,
     recentRate: recentRate,
     staleFactor: staleFactor,
+    contextAgeMs: contextAgeMs,
+    isContextStale: isContextStale,
     effectiveRate: effectiveRate,
     confidence: confidence,
+    trendOf: trendOf,
     hitRate: hitRate,
     recentHitRate: recentHitRate,
     streakOf: streakOf,

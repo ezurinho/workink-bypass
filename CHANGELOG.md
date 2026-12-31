@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.12.0 — 2026-12-31
+
+### Added
+- New check `memory_context_age` and action `prune_agent_memory`: flags memory contexts that have not run for 90 days, drops them and their old history entries, and verifies the memory file after pruning.
+- Status reporting: `status` and round notes show the trend per action and context (up, down or flat), `status` shows the last failure detail per action, and `run` shows the win streak momentum when it applies.
+
+### Changed
+- Decision rules: memory context pruning runs after memory health compaction and before the userscript rebuild.
+- `write_round_notes` and the README Repo agent section describe context pruning, trend and last failure reporting.
+- Tests: new tests for stale memory contexts, status trend and last failure, and the prune action.
+
 ## 1.11.0 — 2026-12-31
 
 ### Added

@@ -124,6 +124,7 @@ const ACTION_DESCRIPTIONS = {
   sync_agent_section: 'sync the README Repo agent section with the CLI text.',
   repair_agent_memory: 'repair the agent memory file.',
   compact_agent_memory: 'compact agent memory and fix counts.',
+  prune_agent_memory: 'prune memory contexts older than 90 days.',
 };
 
 const REPO_AGENT_SECTION = [
@@ -131,10 +132,10 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, license, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, the README agent section, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
+  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, license, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, the README agent section, userscript header and panel line, CI workflow, memory health, memory context age and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
   '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it, and that caution fades with age on the same clock as the rate decay. A win streak of 4 or more adds a small momentum bonus (5% per extra win, capped at 15%) that fades with age and resets on a failure. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, restore the license, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, sync the README Repo agent section, repair memory or compact memory. After a successful action the agent verifies the matching real check and only records a win when that check passes. A dry run and blocked actions are skipped.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. If an action says ok but its check still fails, the cycle records a loss with the check detail. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, restore the license, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, sync the README Repo agent section, repair memory, compact memory or prune stale memory contexts. After a successful action the agent verifies the matching real check and only records a win when that check passes. A dry run and blocked actions are skipped.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. If an action says ok but its check still fails, the cycle records a loss with the check detail. Contexts that have not run for 90 days and their old history entries are pruned by `prune_agent_memory`. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence, context weight, trend and last failure per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
   '',
   '### Actions',
   '',
@@ -154,6 +155,7 @@ const REPO_AGENT_SECTION = [
   '- `sync_agent_section` — sync the README Repo agent section with the CLI text.',
   '- `repair_agent_memory` — repair the agent memory file.',
   '- `compact_agent_memory` — compact agent memory and fix counts.',
+  '- `prune_agent_memory` — prune memory contexts older than 90 days.',
   '',
   '```bash',
   'node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn',
@@ -741,6 +743,38 @@ function checkMemoryHealth() {
       history.length +
       ' history entries)',
   };
+}
+
+function checkMemoryContextAge() {
+  const file = path.join(ROOT, MEMORY_FILE);
+  if (!fs.existsSync(file)) return { name: 'memory_context_age', ok: true, detail: 'memory file will be created on first run' };
+  let raw;
+  try {
+    raw = JSON.parse(toLf(fs.readFileSync(file, 'utf8')));
+  } catch (err) {
+    return { name: 'memory_context_age', ok: false, detail: 'memory file is not valid JSON' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { name: 'memory_context_age', ok: false, detail: 'memory is not a JSON object' };
+  }
+  const mem = core.normalizeMemory(raw);
+  const now = new Date().toISOString();
+  const stale = [];
+  let total = 0;
+  Object.keys(mem.contexts || {}).forEach((kind) => {
+    const map = mem.contexts[kind];
+    Object.keys(map || {}).forEach((context) => {
+      total += 1;
+      const stat = map[context];
+      if (core.isContextStale(stat, now, core.CONTEXT_MAX_AGE_MS)) {
+        stale.push(kind + ' [' + context + '] last ' + stat.last);
+      }
+    });
+  });
+  if (stale.length) {
+    return { name: 'memory_context_age', ok: false, detail: 'stale memory contexts: ' + joinIssues(stale) };
+  }
+  return { name: 'memory_context_age', ok: true, detail: 'memory contexts are fresh (' + total + ' entries)' };
 }
 
 function parseUserscriptHeader(scriptSource) {
@@ -1378,6 +1412,7 @@ function observe() {
   );
   checks.push(checkMemoryFile());
   checks.push(checkMemoryHealth());
+  checks.push(checkMemoryContextAge());
 
   const errors = [];
   checks.forEach((check) => {
@@ -1432,6 +1467,7 @@ function verifyAction(candidate) {
   if (kind === 'sync_agent_section') return checkDocsAgentSection(readme);
   if (kind === 'repair_agent_memory') return checkMemoryFile();
   if (kind === 'compact_agent_memory') return checkMemoryHealth();
+  if (kind === 'prune_agent_memory') return checkMemoryContextAge();
   return null;
 }
 
@@ -1479,6 +1515,24 @@ function rules(observation) {
       checks.memory_health.detail,
       0.91,
       'memory stats, contexts, blocked and history are consistent'
+    );
+  }
+
+  if (
+    checks.memory_valid &&
+    checks.memory_valid.ok &&
+    checks.memory_health &&
+    checks.memory_health.ok &&
+    checks.memory_context_age &&
+    !checks.memory_context_age.ok
+  ) {
+    add(
+      'prune_agent_memory',
+      MEMORY_FILE,
+      'Prune stale memory contexts',
+      checks.memory_context_age.detail,
+      0.89,
+      'memory contexts are fresh'
     );
   }
 
@@ -2010,7 +2064,9 @@ const actions = {
         Math.round(core.STALE_AFTER_MS / 3600000) +
         ' hours decay back toward 0.5 with a ' +
         Math.round(core.STALE_HALF_LIFE_MS / 86400000) +
-        '-day half-life. After each action the agent verifies the matching real check and records a win only when that check passes.'
+        '-day half-life. Contexts that have not run for ' +
+        Math.round(core.CONTEXT_MAX_AGE_MS / 86400000) +
+        ' days and their old history entries are pruned by `prune_agent_memory`. After each action the agent verifies the matching real check and records a win only when that check passes.'
     );
     lines.push(
       '- Hit rate: ' +
@@ -2040,6 +2096,8 @@ const actions = {
             stat.rate.toFixed(3) +
             ', recent ' +
             stat.recent.toFixed(3) +
+            ', trend ' +
+            stat.trend +
             ', confidence ' +
             Math.round(stat.confidence * 100) +
             '%, streak ' +
@@ -2455,6 +2513,62 @@ const actions = {
         ' history entries)',
     };
   },
+
+  prune_agent_memory(candidate, options = {}) {
+    const file = path.join(ROOT, MEMORY_FILE);
+    if (!fs.existsSync(file)) return { ok: true, changed: [], detail: 'memory file does not exist yet' };
+    let raw;
+    try {
+      raw = JSON.parse(toLf(fs.readFileSync(file, 'utf8')));
+    } catch (err) {
+      return { ok: false, changed: [], detail: 'memory file is not valid JSON; repair_agent_memory replaces it' };
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, changed: [], detail: 'memory is not a JSON object; repair_agent_memory replaces it' };
+    }
+    const mem = core.normalizeMemory(raw);
+    const now = new Date().toISOString();
+    const removed = [];
+    const staleKeys = {};
+    const contexts = {};
+    Object.keys(mem.contexts || {}).forEach((kind) => {
+      const map = mem.contexts[kind];
+      const freshMap = {};
+      Object.keys(map || {}).forEach((context) => {
+        const stat = map[context];
+        if (core.isContextStale(stat, now, core.CONTEXT_MAX_AGE_MS)) {
+          removed.push(kind + ' [' + context + ']');
+          staleKeys[kind + '|' + context] = true;
+        } else {
+          freshMap[context] = stat;
+        }
+      });
+      if (Object.keys(freshMap).length) contexts[kind] = freshMap;
+    });
+    if (!removed.length) return { ok: true, changed: [], detail: 'memory contexts are already fresh' };
+    mem.contexts = contexts;
+    mem.history = (mem.history || []).filter((item) => {
+      if (!item || !item.kind) return false;
+      return !staleKeys[item.kind + '|' + String(item.context || '')];
+    });
+    if (options.dryRun) {
+      return {
+        ok: true,
+        changed: [MEMORY_FILE],
+        detail: 'dry run: would prune ' + removed.length + ' stale memory context(s): ' + joinIssues(removed),
+      };
+    }
+    saveMemory(mem);
+    const check = checkMemoryContextAge();
+    if (!check.ok) {
+      return { ok: false, changed: [MEMORY_FILE], detail: 'pruned memory contexts but the check failed: ' + check.detail };
+    }
+    return {
+      ok: true,
+      changed: [MEMORY_FILE],
+      detail: 'pruned ' + removed.length + ' stale memory context(s): ' + joinIssues(removed),
+    };
+  },
 };
 
 /* ------------------------------------------------------------------ *
@@ -2548,6 +2662,7 @@ function main(argv) {
           report.chosen.base +
           ', learned ' +
           Number(report.chosen.learned_rate || 0).toFixed(3) +
+          (report.chosen.momentum > 1 ? ', momentum ' + Number(report.chosen.momentum).toFixed(3) : '') +
           (report.chosen.stale ? ', stale' : '') +
           (report.chosen.streak ? ', streak ' + report.chosen.streak : '') +
           (report.chosen.retry ? ', cooldown retry' : '') +
@@ -2616,6 +2731,8 @@ function main(argv) {
             stat.rate.toFixed(3) +
             ', recent ' +
             stat.recent.toFixed(3) +
+            ', trend ' +
+            stat.trend +
             ', confidence ' +
             Math.round(stat.confidence * 100) +
             '% (' +
@@ -2627,7 +2744,11 @@ function main(argv) {
             ' (best ' +
             stat.best_win_streak +
             '), last ' +
-            (stat.last || 'never')
+            (stat.last || 'never') +
+            ', last failure ' +
+            (stat.last_failure
+              ? stat.last_failure.ts + ' [' + stat.last_failure.context + ']: ' + stat.last_failure.detail
+              : 'none')
         );
         Object.keys(stat.contexts || {}).forEach((context) => {
           const ctx = stat.contexts[context];
@@ -2642,6 +2763,8 @@ function main(argv) {
               ctx.rate.toFixed(3) +
               ', recent ' +
               ctx.recent.toFixed(3) +
+              ', trend ' +
+              ctx.trend +
               ', confidence ' +
               Math.round(ctx.confidence * 100) +
               '%, weight ' +

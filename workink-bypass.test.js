@@ -709,6 +709,9 @@ test('userscript exports the shared agent contract', () => {
     'streakCaution',
     'winStreakBoost',
     'staleFactor',
+    'contextAgeMs',
+    'isContextStale',
+    'trendOf',
     'isBlocked',
     'isCooledDown',
     'cooldownMs',
@@ -742,6 +745,7 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.RECENT_HISTORY_WINDOW, 20);
   assert.equal(AGENT_CORE.STALE_AFTER_MS, 12 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.STALE_HALF_LIFE_MS, 3 * 24 * 60 * 60 * 1000);
+  assert.equal(AGENT_CORE.CONTEXT_MAX_AGE_MS, 90 * 24 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.CONTEXT_WEIGHT, 0.5);
   assert.equal(AGENT_CORE.CONTEXT_RECENCY_WEIGHT, 0.4);
   assert.equal(AGENT_CORE.CONTEXT_RECENCY_MIN_TRIES, 4);
@@ -1226,6 +1230,41 @@ test('agent win streak momentum boosts proven actions and fades with age', () =>
   );
   memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:07Z');
   assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1);
+});
+
+test('agent marks stale memory contexts older than ninety days', () => {
+  assert.equal(core.CONTEXT_MAX_AGE_MS, 90 * 24 * 60 * 60 * 1000);
+  const oldStat = { wins: 1, losses: 0, tries: 1, last: '2026-01-01T00:00:00Z', ema: 0.7, streak: 0 };
+  const freshStat = { wins: 1, losses: 0, tries: 1, last: '2026-12-30T00:00:00Z', ema: 0.7, streak: 0 };
+  const now = '2026-12-31T00:00:00Z';
+  assert.equal(core.isContextStale(oldStat, now), true);
+  assert.equal(core.isContextStale(freshStat, now), false);
+  assert.equal(core.isContextStale(oldStat, now, 400 * 24 * 60 * 60 * 1000), false);
+  assert.equal(core.isContextStale({ wins: 0, losses: 0, tries: 0, last: null }, now), false);
+  assert.equal(core.isContextStale(oldStat, null), false);
+  assert.equal(core.contextAgeMs(oldStat, now), 364 * 24 * 60 * 60 * 1000);
+  assert.equal(core.contextAgeMs(freshStat, now), 24 * 60 * 60 * 1000);
+});
+
+test('agent status reports trend and last failure per kind and context', () => {
+  assert.equal(core.trendOf(0.4, 0.4873), 'up');
+  assert.equal(core.trendOf(0.6, 0.5), 'down');
+  assert.equal(core.trendOf(0.5, 0.51), 'flat');
+  assert.equal(core.trendOf(0.5, 0.49), 'flat');
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('fix_docs', 0.8, 'docs');
+  memory = core.learn(memory, candidate, { ok: false, detail: 'missing key' }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, candidate, { ok: false, detail: 'still missing' }, '2026-12-29T20:00:01Z');
+  memory = core.learn(memory, candidate, { ok: true, detail: 'fixed' }, '2026-12-29T20:00:02Z');
+  const summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.fix_docs.trend, 'up');
+  assert.equal(summary.per_kind.fix_docs.contexts.docs.trend, 'up');
+  assert.equal(summary.per_kind.fix_docs.last_failure.ts, '2026-12-29T20:00:01Z');
+  assert.equal(summary.per_kind.fix_docs.last_failure.context, 'docs');
+  assert.equal(summary.per_kind.fix_docs.last_failure.detail, 'still missing');
+  assert.equal(summary.per_kind.fix_docs.contexts.docs.last_failure.detail, 'still missing');
+  const clean = core.summarizeMemory(core.createMemory());
+  assert.equal(Object.keys(clean.per_kind).length, 0);
 });
 
 test('agent verifies action results and learns from a failed check', () => {
@@ -2241,7 +2280,7 @@ test('real CLI documents the agent actions in README', () => {
     const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     const afterCheck = after.observation.checks.find((check) => check.name === 'docs_agent_actions');
     assert.equal(afterCheck.ok, true);
-    assert.match(afterCheck.detail, /README lists all 16 agent actions/);
+    assert.match(afterCheck.detail, /README lists all 17 agent actions/);
 
     const partial = original.replace(/^- `fix_files_list` — .*\n/m, '');
     assert.notEqual(partial, original);
@@ -2336,6 +2375,88 @@ test('real CLI checks and restores the MIT license file', () => {
     assert.equal(missingReal.result.ok, true);
     assert.match(missingReal.result.detail, /wrote the MIT LICENSE file/);
     assert.equal(fs.readFileSync(licensePath, 'utf8').replace(/\r\n/g, '\n'), original);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI prunes stale memory contexts and their old history', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const memDir = path.join(dir, '.agent');
+    const memPath = path.join(memDir, 'memory.json');
+    fs.mkdirSync(memDir, { recursive: true });
+    const memory = {
+      version: 1,
+      stats: {
+        fix_docs: { wins: 2, losses: 0, tries: 2, last: '2026-12-30T00:00:00Z', ema: 0.8, streak: 0 },
+      },
+      contexts: {
+        fix_docs: {
+          old: { wins: 1, losses: 0, tries: 1, last: '2026-01-01T00:00:00Z', ema: 0.7, streak: 0 },
+          fresh: { wins: 1, losses: 0, tries: 1, last: '2026-12-30T00:00:00Z', ema: 0.7, streak: 0 },
+        },
+      },
+      blocked: [],
+      history: [
+        { ts: '2026-01-01T00:00:00Z', kind: 'fix_docs', context: 'old', score: 0.5, ok: true, detail: 'old win' },
+        { ts: '2026-12-30T00:00:00Z', kind: 'fix_docs', context: 'fresh', score: 0.5, ok: true, detail: 'fresh win' },
+      ],
+      cycles: 3,
+    };
+    const text = JSON.stringify(memory, null, 2) + '\n';
+    fs.writeFileSync(memPath, text);
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'prune_agent_memory');
+    assert.equal(dry.result, null);
+    const ageCheck = dry.observation.checks.find((check) => check.name === 'memory_context_age');
+    assert.equal(ageCheck.ok, false);
+    assert.match(ageCheck.detail, /stale memory contexts: fix_docs \[old\]/);
+    assert.equal(fs.readFileSync(memPath, 'utf8'), text);
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'prune_agent_memory');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('.agent/memory.json'), true);
+    const fixed = JSON.parse(fs.readFileSync(memPath, 'utf8'));
+    assert.equal(fixed.contexts.fix_docs.old, undefined);
+    assert.equal(fixed.contexts.fix_docs.fresh.wins, 1);
+    assert.equal(fixed.stats.fix_docs.wins, 2);
+    assert.equal(fixed.stats.prune_agent_memory.wins, 1);
+    assert.equal(fixed.stats.prune_agent_memory.tries, 1);
+    assert.equal(fixed.history.some((item) => item.kind === 'fix_docs' && item.context === 'old'), false);
+    assert.equal(fixed.history.some((item) => item.kind === 'fix_docs' && item.context === 'fresh'), true);
+    const next = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const okAge = next.observation.checks.find((check) => check.name === 'memory_context_age');
+    assert.equal(okAge.ok, true);
+    assert.match(okAge.detail, /memory contexts are fresh/);
+    assert.equal(next.chosen.kind, 'write_round_notes');
+
+    const onlyOld = {
+      version: 1,
+      stats: { fix_docs: { wins: 1, losses: 0, tries: 1, last: '2026-01-01T00:00:00Z', ema: 0.7, streak: 0 } },
+      contexts: {
+        fix_docs: { old: { wins: 1, losses: 0, tries: 1, last: '2026-01-01T00:00:00Z', ema: 0.7, streak: 0 } },
+      },
+      blocked: [],
+      history: [{ ts: '2026-01-01T00:00:00Z', kind: 'fix_docs', context: 'old', score: 0.5, ok: true, detail: 'old win' }],
+      cycles: 4,
+    };
+    fs.writeFileSync(memPath, JSON.stringify(onlyOld, null, 2) + '\n');
+    const onlyDry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(onlyDry.chosen.kind, 'prune_agent_memory');
+    const onlyReal = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(onlyReal.chosen.kind, 'prune_agent_memory');
+    assert.equal(onlyReal.result.ok, true);
+    const afterAll = JSON.parse(fs.readFileSync(memPath, 'utf8'));
+    assert.equal(afterAll.contexts && afterAll.contexts.fix_docs, undefined);
+    assert.equal(afterAll.history.some((item) => item.kind === 'fix_docs'), false);
+    const afterAllDry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const ageAfter = afterAllDry.observation.checks.find((check) => check.name === 'memory_context_age');
+    assert.equal(ageAfter.ok, true);
+    const healthAfter = afterAllDry.observation.checks.find((check) => check.name === 'memory_health');
+    assert.equal(healthAfter.ok, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
