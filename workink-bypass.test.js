@@ -697,6 +697,7 @@ test('userscript exports the shared agent contract', () => {
     'learn',
     'rate',
     'contextRate',
+    'contextWeight',
     'recentRate',
     'effectiveRate',
     'confidence',
@@ -733,6 +734,8 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.RECENT_HISTORY_WINDOW, 20);
   assert.equal(AGENT_CORE.STALE_AFTER_MS, 12 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.STALE_HALF_LIFE_MS, 3 * 24 * 60 * 60 * 1000);
+  assert.equal(AGENT_CORE.CONTEXT_WEIGHT, 0.5);
+  assert.equal(AGENT_CORE.RECENCY_WEIGHT, 0.4);
 });
 
 test('settings panel has the light repo agent line', () => {
@@ -972,6 +975,29 @@ test('agent context-aware rate prefers the proven context', () => {
   assert.ok(ranked[0].score > ranked[1].score);
 });
 
+test('agent context weight grows with context confidence', () => {
+  let memory = core.createMemory();
+  const docs = fakeCandidate('fix_docs', 0.8, 'docs');
+  for (let i = 0; i < 4; i += 1) {
+    memory = core.learn(memory, docs, { ok: true }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  const newWeight = core.contextWeight(memory, 'fix_docs', 'new');
+  const docsWeight = core.contextWeight(memory, 'fix_docs', 'docs');
+  assert.equal(newWeight, 0.25);
+  assert.ok(docsWeight > newWeight, 'proven context gets more weight');
+  assert.ok(docsWeight < 0.5, 'context weight stays below the cap');
+  assert.ok(Math.abs(docsWeight - (0.5 * 5) / 6) < 1e-9);
+  const kindRate = core.rate(memory, 'fix_docs');
+  const recent = core.recentRate(memory, 'fix_docs');
+  const round4 = (value) => Math.round(value * 10000) / 10000;
+  const expectedNew = round4(0.6 * ((1 - newWeight) * kindRate + newWeight * 0.5) + 0.4 * recent);
+  const effectiveNew = core.effectiveRate(memory, 'fix_docs', 'new');
+  const effectiveDocs = core.effectiveRate(memory, 'fix_docs', 'docs');
+  assert.equal(effectiveNew, expectedNew);
+  assert.ok(effectiveNew > 0.78, 'new context leans on the kind rate');
+  assert.ok(effectiveDocs > effectiveNew, 'proven context still wins');
+});
+
 test('agent recency rate reacts faster than the Laplace rate', () => {
   let memory = core.createMemory();
   const candidate = fakeCandidate('sync_version', 0.9, 'version');
@@ -1007,6 +1033,40 @@ test('agent failure streak counter resets on success', () => {
   memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:05Z');
   assert.equal(memory.stats.refresh_checksums.streak, 1);
   assert.equal(core.isBlocked(memory, candidate, '2026-12-29T20:00:06Z'), false);
+});
+
+test('agent win streaks track current and best runs per kind and context', () => {
+  let memory = core.createMemory();
+  const sync = fakeCandidate('sync_version', 0.95, 'version');
+  const other = fakeCandidate('sync_version', 0.95, 'other');
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:00Z');
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:01Z');
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:02Z');
+  let summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.sync_version.win_streak, 3);
+  assert.equal(summary.per_kind.sync_version.best_win_streak, 3);
+  assert.equal(summary.per_kind.sync_version.contexts.version.win_streak, 3);
+  assert.equal(summary.per_kind.sync_version.contexts.version.best_win_streak, 3);
+
+  memory = core.learn(memory, sync, { ok: false }, '2026-12-29T20:00:03Z');
+  summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.sync_version.win_streak, 0);
+  assert.equal(summary.per_kind.sync_version.best_win_streak, 3);
+  assert.equal(summary.per_kind.sync_version.contexts.version.win_streak, 0);
+  assert.equal(summary.per_kind.sync_version.contexts.version.best_win_streak, 3);
+
+  memory = core.learn(memory, other, { ok: true }, '2026-12-29T20:00:04Z');
+  summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.sync_version.win_streak, 1);
+  assert.equal(summary.per_kind.sync_version.contexts.version.win_streak, 0);
+  assert.equal(summary.per_kind.sync_version.contexts.other.win_streak, 1);
+  assert.equal(summary.per_kind.sync_version.contexts.other.best_win_streak, 1);
+
+  memory = core.learn(memory, sync, { ok: true }, '2026-12-29T20:00:05Z');
+  summary = core.summarizeMemory(memory);
+  assert.equal(summary.per_kind.sync_version.win_streak, 2);
+  assert.equal(summary.per_kind.sync_version.best_win_streak, 3);
+  assert.equal(summary.per_kind.sync_version.contexts.version.win_streak, 1);
 });
 
 test('agent cooldown blocks a failed action, then allows one retry with a longer cooldown', () => {
@@ -1864,6 +1924,57 @@ test('real CLI adds the CI check workflow and leaves custom workflows alone', ()
     assert.equal(blocked.result.ok, false);
     assert.match(blocked.result.detail, /edit them by hand/);
     assert.equal(fs.readFileSync(workflowPath, 'utf8'), custom);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI documents the agent actions in README', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const readmePath = path.join(dir, 'README.md');
+    const original = fs.readFileSync(readmePath, 'utf8');
+    const broken = original.replace(/### Actions\n[\s\S]*?\n\n(?=```bash)/, '');
+    assert.notEqual(broken, original);
+    assert.equal(broken.includes('### Actions'), false);
+    fs.writeFileSync(readmePath, broken);
+
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'write_round_notes');
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'update_research_index');
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'fix_agent_docs');
+    assert.equal(dry.result, null);
+    const agentCheck = dry.observation.checks.find((check) => check.name === 'docs_agent_actions');
+    assert.equal(agentCheck.ok, false);
+    assert.match(agentCheck.detail, /### Actions list/);
+    assert.equal(fs.readFileSync(readmePath, 'utf8'), broken);
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'fix_agent_docs');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('README.md'), true);
+    const next = fs.readFileSync(readmePath, 'utf8');
+    assert.match(next, /^### Actions$/m);
+    assert.match(next, /- `fix_agent_docs` — document every agent action in README\./);
+    assert.equal(next, original);
+
+    const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    const afterCheck = after.observation.checks.find((check) => check.name === 'docs_agent_actions');
+    assert.equal(afterCheck.ok, true);
+    assert.match(afterCheck.detail, /README lists all 12 agent actions/);
+
+    const partial = original.replace(/^- `fix_files_list` — .*\n/m, '');
+    assert.notEqual(partial, original);
+    fs.writeFileSync(readmePath, partial);
+    const partialDry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(partialDry.chosen.kind, 'fix_agent_docs');
+    const partialCheck = partialDry.observation.checks.find((check) => check.name === 'docs_agent_actions');
+    assert.equal(partialCheck.ok, false);
+    assert.match(partialCheck.detail, /missing action fix_files_list/);
+    assert.equal(fs.readFileSync(readmePath, 'utf8'), partial);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.6.0
+// @version      1.7.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.6.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.7.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -838,10 +838,22 @@
       return round4(staleDecay(stat.last, now));
     }
 
+    function contextTries(memory, kind, context) {
+      var map = memory && isObject(memory.contexts) && isObject(memory.contexts[kind]) ? memory.contexts[kind] : null;
+      var stat = map ? map[contextOf({ context: context })] : null;
+      return stat ? toCount(stat.tries) : 0;
+    }
+
+    function contextWeight(memory, kind, context) {
+      var tries = contextTries(memory, kind, context);
+      return CONTEXT_WEIGHT * ((tries + 1) / (tries + 2));
+    }
+
     function effectiveRate(memory, kind, context, now) {
       var kindRate = rate(memory, kind);
       var ctxRate = contextRate(memory, kind, context);
-      var baseRate = (1 - CONTEXT_WEIGHT) * kindRate + CONTEXT_WEIGHT * ctxRate;
+      var weight = contextWeight(memory, kind, context);
+      var baseRate = (1 - weight) * kindRate + weight * ctxRate;
       var recent = recentRate(memory, kind);
       var blended = (1 - RECENCY_WEIGHT) * baseRate + RECENCY_WEIGHT * recent;
       var decay = staleDecay(memory && isObject(memory.stats) && memory.stats[kind] ? memory.stats[kind].last : null, now);
@@ -921,7 +933,8 @@
     }
 
 
-    function summarizeStat(stat, kindRateValue, kindRecentValue, kindConfidenceValue) {
+    function summarizeStat(stat, kindRateValue, kindRecentValue, kindConfidenceValue, winStreak) {
+      var streakInfo = winStreak || { current: 0, best: 0 };
       return {
         wins: stat.wins,
         losses: stat.losses,
@@ -930,8 +943,32 @@
         recent: round4(kindRecentValue),
         confidence: round4(kindConfidenceValue),
         streak: toCount(stat.streak),
+        win_streak: toCount(streakInfo.current),
+        best_win_streak: toCount(streakInfo.best),
         last: stat.last || null,
       };
+    }
+
+    function winStreaksFromHistory(history) {
+      var kinds = {};
+      var contexts = {};
+      (Array.isArray(history) ? history : []).forEach(function (item) {
+        if (!item || !item.kind) return;
+        var kind = item.kind;
+        var context = contextOf(item);
+        if (!isObject(kinds[kind])) kinds[kind] = { current: 0, best: 0 };
+        if (!isObject(contexts[kind])) contexts[kind] = {};
+        if (!isObject(contexts[kind][context])) contexts[kind][context] = { current: 0, best: 0 };
+        [kinds[kind], contexts[kind][context]].forEach(function (entry) {
+          if (item.ok) {
+            entry.current += 1;
+            if (entry.current > entry.best) entry.best = entry.current;
+          } else {
+            entry.current = 0;
+          }
+        });
+      });
+      return { kinds: kinds, contexts: contexts };
     }
 
     function summarizeMemory(memory) {
@@ -939,6 +976,7 @@
       var perKind = {};
       var wins = 0;
       var tries = 0;
+      var winStreaks = winStreaksFromHistory(mem.history);
 
       Object.keys(mem.stats)
         .sort()
@@ -946,18 +984,20 @@
           var stat = mem.stats[kind];
           wins += stat.wins;
           tries += stat.tries;
-          var entry = summarizeStat(stat, rate(mem, kind), recentRate(mem, kind), confidence(mem, kind));
+          var entry = summarizeStat(stat, rate(mem, kind), recentRate(mem, kind), confidence(mem, kind), winStreaks.kinds[kind]);
           var contexts = {};
           var map = isObject(mem.contexts) && isObject(mem.contexts[kind]) ? mem.contexts[kind] : {};
           Object.keys(map)
             .sort()
             .forEach(function (context) {
               var cstat = map[context];
+              var contextStreaks = winStreaks.contexts[kind] && winStreaks.contexts[kind][context];
               contexts[context] = summarizeStat(
                 cstat,
                 (cstat.wins + 1) / (cstat.wins + cstat.losses + 2),
                 cstat.ema,
-                cstat.tries / (cstat.tries + CONFIDENCE_PRIOR)
+                cstat.tries / (cstat.tries + CONFIDENCE_PRIOR),
+                contextStreaks
               );
             });
           entry.contexts = contexts;
@@ -1743,11 +1783,14 @@
       RECENT_HISTORY_WINDOW: RECENT_HISTORY_WINDOW,
       STALE_AFTER_MS: STALE_AFTER_MS,
       STALE_HALF_LIFE_MS: STALE_HALF_LIFE_MS,
+      CONTEXT_WEIGHT: CONTEXT_WEIGHT,
+      RECENCY_WEIGHT: RECENCY_WEIGHT,
       BROWSER_KEYS: BROWSER_KEYS,
       createMemory: createMemory,
       normalizeMemory: normalizeMemory,
       rate: rate,
       contextRate: contextRate,
+      contextWeight: contextWeight,
       recentRate: recentRate,
       staleFactor: staleFactor,
       effectiveRate: effectiveRate,

@@ -75,21 +75,51 @@ const CANONICAL_MATCHES = [
 const SPANISH_PATTERN =
   /[áéíóúüñ¿¡]|\b(los|las|para|pero|tambien|desde|hasta|cuando|donde|porque|sobre|entre|esto|esta|este|del|que|como|muy|hay|fue|estan|una|uno|unos|unas)\b/i;
 
+const ACTION_DESCRIPTIONS = {
+  sync_version: 'sync version strings to package.json.',
+  rebuild_userscript: 'rebuild the userscript agent core and checksums.',
+  refresh_checksums: 'refresh SHA256SUMS.txt.',
+  fix_docs: 'fix README and CHANGELOG docs.',
+  fix_readme_truth: 'sync README hosts, keys, shortcuts and defaults with code.',
+  fix_userscript_header: 'fix userscript header metadata, update URLs and match rules.',
+  add_ci_workflow: 'add the CI check workflow.',
+  write_round_notes: 'write round notes for this version.',
+  update_research_index: 'update the research docs index.',
+  fix_agent_docs: 'document every agent action in README.',
+  fix_files_list: 'sync the README Files list.',
+  repair_agent_memory: 'repair the agent memory file.',
+};
+
 const REPO_AGENT_SECTION = [
   '## Repo agent',
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes.',
+  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence, so a new context leans on the kind rate first. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, document agent actions in README, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best) and confidence per action and context.',
+  '',
+  '### Actions',
+  '',
+  '- `sync_version` — sync version strings to package.json.',
+  '- `rebuild_userscript` — rebuild the userscript agent core and checksums.',
+  '- `refresh_checksums` — refresh SHA256SUMS.txt.',
+  '- `fix_docs` — fix README and CHANGELOG docs.',
+  '- `fix_readme_truth` — sync README hosts, keys, shortcuts and defaults with code.',
+  '- `fix_userscript_header` — fix userscript header metadata, update URLs and match rules.',
+  '- `write_round_notes` — write round notes for this version.',
+  '- `add_ci_workflow` — add the CI check workflow.',
+  '- `update_research_index` — update the research docs index.',
+  '- `fix_agent_docs` — document every agent action in README.',
+  '- `fix_files_list` — sync the README Files list.',
+  '- `repair_agent_memory` — repair the agent memory file.',
   '',
   '```bash',
   'node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn',
   'node tools/agent-cli.mjs run --dry-run   # show the decision, change nothing',
   'node tools/agent-cli.mjs run --json      # machine-readable report',
-  'node tools/agent-cli.mjs status          # hit rate, confidence per action, contexts, blocked list',
+  'node tools/agent-cli.mjs status          # hit rate, confidence, win streaks, contexts, blocked list',
   'node tools/agent-cli.mjs reset-memory    # archive memory and start fresh',
   '```',
   '',
@@ -747,6 +777,70 @@ function checkDocsFilesList(version) {
   };
 }
 
+function readmeRepoAgentSection(text) {
+  const source = toLf(text);
+  const startMatch = /^## Repo agent\s*$/m.exec(source);
+  if (!startMatch) return null;
+  const afterStart = startMatch.index + startMatch[0].length;
+  const rest = source.slice(afterStart);
+  const next = /\n##\s+/.exec(rest);
+  const end = next ? afterStart + next.index : source.length;
+  return { start: startMatch.index, end, text: source.slice(startMatch.index, end) };
+}
+
+function actionKinds() {
+  const source = toLf(readText('tools/agent-cli.mjs'));
+  const start = source.indexOf('const actions = {');
+  if (start < 0) return [];
+  const block = source.slice(start);
+  const end = block.indexOf('\n};');
+  const body = end >= 0 ? block.slice(0, end) : block;
+  const kinds = [];
+  const re = /^  ([a-z][a-z0-9_]*)\(candidate, options = \{\}\) \{/gm;
+  let match;
+  while ((match = re.exec(body))) kinds.push(match[1]);
+  return kinds;
+}
+
+function parseAgentActions(text) {
+  const section = readmeRepoAgentSection(text);
+  if (!section) return { section: null, found: false, entries: {}, headingIndex: -1, blockEnd: -1 };
+  const heading = /^### Actions\s*$/m.exec(section.text);
+  if (!heading) return { section, found: false, entries: {}, headingIndex: -1, blockEnd: -1 };
+  const headingEnd = heading.index + heading[0].length;
+  const afterHeading = section.text.slice(headingEnd);
+  const stop = /\n(?=###\s+|```)/.exec(afterHeading);
+  const blockEnd = stop ? headingEnd + stop.index + 1 : section.text.length;
+  const block = section.text.slice(headingEnd, blockEnd);
+  const entries = {};
+  block.split('\n').forEach((line) => {
+    const match = /^\s*-\s+`([a-z][a-z0-9_]*)`\s+—\s+(.+?)\s*$/.exec(line);
+    if (match) entries[match[1]] = match[2];
+  });
+  return { section, found: true, entries, headingIndex: heading.index, blockEnd };
+}
+
+function checkDocsAgentActions(readme) {
+  const kinds = actionKinds();
+  if (!kinds.length) {
+    return { name: 'docs_agent_actions', ok: false, detail: 'no agent actions found in tools/agent-cli.mjs' };
+  }
+  const parsed = parseAgentActions(readme);
+  if (!parsed.section) return { name: 'docs_agent_actions', ok: false, detail: 'README is missing the ## Repo agent section' };
+  if (!parsed.found) {
+    return { name: 'docs_agent_actions', ok: false, detail: 'README is missing the ### Actions list under Repo agent' };
+  }
+  const issues = [];
+  kinds.forEach((kind) => {
+    if (!parsed.entries[kind]) issues.push('missing action ' + kind);
+  });
+  return {
+    name: 'docs_agent_actions',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : 'README lists all ' + kinds.length + ' agent actions',
+  };
+}
+
 function checkCiWorkflow() {
   const dir = path.join(ROOT, '.github', 'workflows');
   let names = [];
@@ -992,6 +1086,7 @@ function observe() {
   checks.push(checkDocsRoundNotes(versions.package));
   checks.push(checkDocsIndex(versions.package));
   checks.push(checkDocsFilesList(versions.package));
+  checks.push(checkDocsAgentActions(readme));
   checks.push(checkReadmeTruth(readme, defaultConfig, scriptSource));
   checks.push(checkUserscriptHeader(scriptSource));
   checks.push(checkCiWorkflow());
@@ -1169,6 +1264,17 @@ function rules(observation) {
       checks.docs_index.detail,
       0.43,
       RESEARCH_INDEX + ' links every round note'
+    );
+  }
+
+  if (checks.docs_agent_actions && !checks.docs_agent_actions.ok && checks.docs_readme && checks.docs_readme.ok) {
+    add(
+      'fix_agent_docs',
+      README_FILE,
+      'Document agent actions in README',
+      checks.docs_agent_actions.detail,
+      0.42,
+      'README Repo agent section lists every agent action'
     );
   }
 
@@ -1474,7 +1580,9 @@ const actions = {
     lines.push(
       '- Learned rate: blends the kind Laplace rate, the context Laplace rate and a recency-weighted rate (EMA, alpha ' +
         core.RECENCY_ALPHA +
-        '). A failure streak lowers the score by ' +
+        '). The context weight grows with context confidence up to ' +
+        core.CONTEXT_WEIGHT +
+        ', so a new context leans on the kind rate first. A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
         '% until a success resets it. Rates that have not run for ' +
         Math.round(core.STALE_AFTER_MS / 3600000) +
@@ -1514,7 +1622,11 @@ const actions = {
             Math.round(stat.confidence * 100) +
             '%, streak ' +
             stat.streak +
-            ' (' +
+            ', win streak ' +
+            stat.win_streak +
+            ' (best ' +
+            stat.best_win_streak +
+            ') (' +
             stat.wins +
             ' wins, ' +
             stat.losses +
@@ -1645,6 +1757,48 @@ const actions = {
       changed: [RESEARCH_INDEX],
       detail: 'wrote ' + RESEARCH_INDEX + ' with ' + files.length + ' round note(s)',
     };
+  },
+
+  fix_agent_docs(candidate, options = {}) {
+    const text = toLf(readText(README_FILE));
+    const parsed = parseAgentActions(text);
+    if (!parsed.section) return { ok: false, changed: [], detail: 'README is missing the ## Repo agent section' };
+    const kinds = actionKinds();
+    if (!kinds.length) return { ok: false, changed: [], detail: 'no agent actions found in tools/agent-cli.mjs' };
+    const lines = ['### Actions', ''];
+    kinds.forEach((kind) => {
+      lines.push('- `' + kind + '` — ' + (ACTION_DESCRIPTIONS[kind] || 'run the ' + kind + ' action.'));
+    });
+    const block = lines.join('\n') + '\n\n';
+    const section = parsed.section;
+    let nextSection;
+    if (parsed.found) {
+      const before = section.text.slice(0, parsed.headingIndex);
+      const after = section.text.slice(parsed.blockEnd).replace(/^\n+/, '');
+      nextSection = before + (after ? block : block.replace(/\n\n$/, '\n')) + after;
+    } else {
+      const fence = /\n```/.exec(section.text);
+      if (fence) {
+        nextSection = section.text.slice(0, fence.index + 1) + block + section.text.slice(fence.index + 1);
+      } else {
+        nextSection = section.text.replace(/\s*$/, '') + '\n\n' + block.replace(/\n\n$/, '\n');
+      }
+    }
+    const next = text.slice(0, section.start) + nextSection + text.slice(section.end);
+    if (next === text) return { ok: true, changed: [], detail: 'README agent actions list is already current' };
+    if (options.dryRun) {
+      return { ok: true, changed: [README_FILE], detail: 'dry run: would list ' + kinds.length + ' agent actions in README' };
+    }
+    writeIfChanged(README_FILE, next);
+    const check = checkDocsAgentActions(readText(README_FILE));
+    if (!check.ok) {
+      return {
+        ok: false,
+        changed: [README_FILE],
+        detail: 'updated README agent actions but the check failed: ' + check.detail,
+      };
+    }
+    return { ok: true, changed: [README_FILE], detail: 'listed ' + kinds.length + ' agent actions in README' };
   },
 
   fix_files_list(candidate, options = {}) {
@@ -1884,7 +2038,11 @@ function main(argv) {
             stat.tries +
             ' tries), streak ' +
             stat.streak +
-            ', last ' +
+            ', win streak ' +
+            stat.win_streak +
+            ' (best ' +
+            stat.best_win_streak +
+            '), last ' +
             (stat.last || 'never')
         );
         Object.keys(stat.contexts || {}).forEach((context) => {
@@ -1903,7 +2061,12 @@ function main(argv) {
               ', confidence ' +
               Math.round(ctx.confidence * 100) +
               '%, streak ' +
-              ctx.streak
+              ctx.streak +
+              ', win streak ' +
+              ctx.win_streak +
+              ' (best ' +
+              ctx.best_win_streak +
+              ')'
           );
         });
       });

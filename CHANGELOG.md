@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.0 — 2026-12-30
+
+### Added
+- Confidence-weighted context blending: the context rate weight now grows with context tries (up to 0.5), so a new context leans on the action kind rate first and a proven context gets more say.
+- Win streaks in the agent summary, `status` and round notes: the current and best win streak per action and context, computed from history and reset by a failure.
+- New check `docs_agent_actions` and action `fix_agent_docs`: the README Repo agent section must list every agent action with a short description, and the agent writes or repairs that list when actions change.
+
+### Changed
+- Decision rules: the README agent actions list is housekeeping after round notes and the docs index, and before the README Files list.
+- README repo agent section describes the new learning, the README actions list and the win streaks.
+- Tests: new tests for confidence-weighted context blending, win streaks and the README agent actions list.
+
 ## 1.6.0 — 2026-12-30
 
 ### Added

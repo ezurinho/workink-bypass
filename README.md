@@ -2,7 +2,7 @@
 
 A userscript that skips the ad steps on work.ink and sends you straight to the destination.
 
-Current version: 1.6.0
+Current version: 1.7.0
 
 No popups. No "read this article". No "install this extension". You open the link, the script does the rest.
 
@@ -115,22 +115,37 @@ node --test
 
 Build the userscript agent block and the checksum file with `npm run build`. Check syntax, build freshness and tests in one step with `npm run check`. GitHub Actions runs `npm run check` on every push and pull request (`.github/workflows/check.yml`).
 
-The test file is `workink-bypass.test.js`. It covers the `duf` and `outgoing.work.ink` decoders, host detection, type detection, the step list builder, monetization events, config merge, stats, badge visibility, popup rules, packet filters, token confirm, frame text reading, destination wait and countdown helpers, plus the repo agent loop, context-aware and recency-weighted learning, time-decayed rates, failure streaks, streak caution scores, recent hit rate, blocked error detail, cooldown, exploration, confidence, cycle recording, the test cache, userscript header and panel checks, CI workflow, English check, round notes, the research docs index, the README Files list, memory, dry run, browser fixes and the real CLI cycle.
+The test file is `workink-bypass.test.js`. It covers the `duf` and `outgoing.work.ink` decoders, host detection, type detection, the step list builder, monetization events, config merge, stats, badge visibility, popup rules, packet filters, token confirm, frame text reading, destination wait and countdown helpers, plus the repo agent loop, context-aware and recency-weighted learning, confidence-weighted context blending, time-decayed rates, failure streaks, win streaks, streak caution scores, recent hit rate, blocked error detail, cooldown, exploration, confidence, cycle recording, the test cache, userscript header and panel checks, CI workflow, English check, round notes, the research docs index, the README Files list, the README agent actions list, memory, dry run, browser fixes and the real CLI cycle.
 
 ## Repo agent
 
 This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.
 
-1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.
-2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.
-3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, sync the README Files list or repair memory. A dry run and blocked actions are skipped.
-4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes.
+1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.
+2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence, so a new context leans on the kind rate first. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.
+3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, document agent actions in README, sync the README Files list or repair memory. A dry run and blocked actions are skipped.
+4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best) and confidence per action and context.
+
+### Actions
+
+- `sync_version` — sync version strings to package.json.
+- `rebuild_userscript` — rebuild the userscript agent core and checksums.
+- `refresh_checksums` — refresh SHA256SUMS.txt.
+- `fix_docs` — fix README and CHANGELOG docs.
+- `fix_readme_truth` — sync README hosts, keys, shortcuts and defaults with code.
+- `fix_userscript_header` — fix userscript header metadata, update URLs and match rules.
+- `write_round_notes` — write round notes for this version.
+- `add_ci_workflow` — add the CI check workflow.
+- `update_research_index` — update the research docs index.
+- `fix_agent_docs` — document every agent action in README.
+- `fix_files_list` — sync the README Files list.
+- `repair_agent_memory` — repair the agent memory file.
 
 ```bash
 node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn
 node tools/agent-cli.mjs run --dry-run   # show the decision, change nothing
 node tools/agent-cli.mjs run --json      # machine-readable report
-node tools/agent-cli.mjs status          # hit rate, confidence per action, contexts, blocked list
+node tools/agent-cli.mjs status          # hit rate, confidence, win streaks, contexts, blocked list
 node tools/agent-cli.mjs reset-memory    # archive memory and start fresh
 ```
 
@@ -152,7 +167,7 @@ agent: Sync version strings · hit rate 100% (1/1) · 0 blocked
 - `.github/workflows/check.yml` — runs `npm run check` on push and pull requests.
 - `.agent/memory.json` — repo agent memory.
 - `docs/research/README.md` — index of round notes.
-- `docs/research/round-1.6.0.md` — round notes for this version, written by the repo agent.
+- `docs/research/round-1.7.0.md` — round notes for this version, written by the repo agent.
 - `package.json` — version, scripts and build metadata.
 - `SHA256SUMS.txt` — checksum of `workink-bypass.user.js`.
 - `CHANGELOG.md` — release notes.
