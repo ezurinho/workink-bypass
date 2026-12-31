@@ -95,6 +95,7 @@ const ACTION_DESCRIPTIONS = {
   update_research_index: 'update the research docs index.',
   fix_agent_docs: 'document every agent action in README.',
   fix_files_list: 'sync the README Files list.',
+  sync_agent_section: 'sync the README Repo agent section with the CLI text.',
   repair_agent_memory: 'repair the agent memory file.',
   compact_agent_memory: 'compact agent memory and fix counts.',
 };
@@ -104,10 +105,10 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, repair memory or compact memory. When the top action is blocked or cooling down, the next best action is explored.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
+  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, the README agent section, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it, and that caution fades with age on the same clock as the rate decay. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, sync the README Repo agent section, repair memory or compact memory. After a successful action the agent verifies the matching real check and only records a win when that check passes. A dry run and blocked actions are skipped.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. If an action says ok but its check still fails, the cycle records a loss with the check detail. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
   '',
   '### Actions',
   '',
@@ -123,6 +124,7 @@ const REPO_AGENT_SECTION = [
   '- `update_research_index` — update the research docs index.',
   '- `fix_agent_docs` — document every agent action in README.',
   '- `fix_files_list` — sync the README Files list.',
+  '- `sync_agent_section` — sync the README Repo agent section with the CLI text.',
   '- `repair_agent_memory` — repair the agent memory file.',
   '- `compact_agent_memory` — compact agent memory and fix counts.',
   '',
@@ -990,6 +992,32 @@ function checkDocsAgentActions(readme) {
   };
 }
 
+function checkDocsAgentSection(readme) {
+  const text = toLf(readme);
+  const section = readmeRepoAgentSection(text);
+  if (!section) return { name: 'docs_agent_section', ok: false, detail: 'README is missing the ## Repo agent section' };
+  const actual = section.text.trim();
+  const expected = REPO_AGENT_SECTION.trim();
+  if (actual === expected) {
+    return { name: 'docs_agent_section', ok: true, detail: 'README Repo agent section matches the CLI section text' };
+  }
+  const actualLines = actual.split('\n');
+  const expectedLines = expected.split('\n');
+  let line = 0;
+  while (line < actualLines.length && line < expectedLines.length && actualLines[line] === expectedLines[line]) line += 1;
+  const actualLine = actualLines[line];
+  const expectedLine = expectedLines[line];
+  let detail;
+  if (actualLine === undefined) {
+    detail = 'README Repo agent section is missing line ' + (line + 1);
+  } else if (expectedLine === undefined) {
+    detail = 'README Repo agent section has extra line ' + (line + 1) + ': "' + actualLine.slice(0, 60) + '"';
+  } else {
+    detail = 'README Repo agent section differs at line ' + (line + 1) + ': "' + actualLine.slice(0, 60) + '"';
+  }
+  return { name: 'docs_agent_section', ok: false, detail: detail };
+}
+
 function checkPackageManifest() {
   let pkg;
   try {
@@ -1284,6 +1312,7 @@ function observe() {
   checks.push(checkDocsIndex(versions.package));
   checks.push(checkDocsFilesList(versions.package));
   checks.push(checkDocsAgentActions(readme));
+  checks.push(checkDocsAgentSection(readme));
   checks.push(checkReadmeTruth(readme, defaultConfig, scriptSource));
   checks.push(checkUserscriptHeader(scriptSource));
   checks.push(checkCiWorkflow());
@@ -1328,6 +1357,37 @@ function observe() {
     deps: readDeps(),
     timestamp: new Date().toISOString(),
   };
+}
+
+function verifyAction(candidate) {
+  const kind = String((candidate && candidate.kind) || '');
+  const scriptSource = readText(SCRIPT_NAME);
+  const readme = readText(README_FILE);
+  const changelog = readText(CHANGELOG_FILE);
+  const versions = readVersions(scriptSource, readme, changelog);
+  const defaultConfig = parseDefaultConfig(scriptSource);
+  if (kind === 'sync_version') return checkVersionConsistency(versions);
+  if (kind === 'rebuild_userscript') {
+    const fresh = checkBuildFreshness(scriptSource);
+    return fresh.ok ? checkChecksums() : fresh;
+  }
+  if (kind === 'refresh_checksums') return checkChecksums();
+  if (kind === 'fix_docs') {
+    const readmeCheck = checkDocsReadme(readme, versions.package, defaultConfig);
+    return readmeCheck.ok ? checkDocsChangelog(changelog, versions.package) : readmeCheck;
+  }
+  if (kind === 'fix_readme_truth') return checkReadmeTruth(readme, defaultConfig, scriptSource);
+  if (kind === 'fix_package_manifest') return checkPackageManifest();
+  if (kind === 'fix_userscript_header') return checkUserscriptHeader(scriptSource);
+  if (kind === 'write_round_notes') return checkDocsRoundNotes(versions.package);
+  if (kind === 'add_ci_workflow') return checkCiWorkflow();
+  if (kind === 'update_research_index') return checkDocsIndex(versions.package);
+  if (kind === 'fix_agent_docs') return checkDocsAgentActions(readme);
+  if (kind === 'fix_files_list') return checkDocsFilesList(versions.package);
+  if (kind === 'sync_agent_section') return checkDocsAgentSection(readme);
+  if (kind === 'repair_agent_memory') return checkMemoryFile();
+  if (kind === 'compact_agent_memory') return checkMemoryHealth();
+  return null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1512,6 +1572,17 @@ function rules(observation) {
       checks.docs_files_list.detail,
       0.41,
       'README Files section lists every repo file'
+    );
+  }
+
+  if (checks.docs_agent_section && !checks.docs_agent_section.ok) {
+    add(
+      'sync_agent_section',
+      README_FILE,
+      'Sync README agent section',
+      checks.docs_agent_section.detail,
+      0.4,
+      'README Repo agent section matches the CLI section text'
     );
   }
 
@@ -1850,11 +1921,11 @@ const actions = {
         core.CONTEXT_RECENCY_MIN_TRIES +
         ' tries, its recent results also count more. A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
-        '% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for ' +
+        '% for each failure in a row (capped at 4) until a success resets it, and that caution fades on the same clock as the rate decay. Rates that have not run for ' +
         Math.round(core.STALE_AFTER_MS / 3600000) +
         ' hours decay back toward 0.5 with a ' +
         Math.round(core.STALE_HALF_LIFE_MS / 86400000) +
-        '-day half-life.'
+        '-day half-life. After each action the agent verifies the matching real check and records a win only when that check passes.'
     );
     lines.push(
       '- Hit rate: ' +
@@ -2109,6 +2180,33 @@ const actions = {
     };
   },
 
+  sync_agent_section(candidate, options = {}) {
+    const readme = readText(README_FILE);
+    const text = toLf(readme);
+    const section = readmeRepoAgentSection(text);
+    let next;
+    if (!section) {
+      next = text.replace(/\n+$/, '') + '\n\n' + REPO_AGENT_SECTION + '\n';
+    } else {
+      const after = text.slice(section.end).replace(/^\n+/, '');
+      next = text.slice(0, section.start) + REPO_AGENT_SECTION + '\n' + (after ? '\n' + after : '');
+    }
+    if (next === text) return { ok: true, changed: [], detail: 'README Repo agent section is already current' };
+    if (options.dryRun) {
+      return { ok: true, changed: [README_FILE], detail: 'dry run: would sync the README Repo agent section' };
+    }
+    writeIfChanged(README_FILE, next);
+    const check = checkDocsAgentSection(next);
+    if (!check.ok) {
+      return {
+        ok: false,
+        changed: [README_FILE],
+        detail: 'updated README Repo agent section but the check failed: ' + check.detail,
+      };
+    }
+    return { ok: true, changed: [README_FILE], detail: 'synced the README Repo agent section with the CLI text' };
+  },
+
   repair_agent_memory(candidate, options = {}) {
     const file = path.join(ROOT, MEMORY_FILE);
     if (!fs.existsSync(file)) {
@@ -2282,6 +2380,7 @@ const agent = core.createAgent({
   observe: observe,
   rules: rules,
   actions: actions,
+  verify: verifyAction,
   loadMemory: loadMemoryFile,
   saveMemory: saveMemory,
   now: () => new Date(),

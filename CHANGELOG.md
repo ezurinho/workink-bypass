@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.0 — 2026-12-31
+
+### Added
+- New check `docs_agent_section` and action `sync_agent_section`: the README Repo agent section must match the CLI section text, and the agent rewrites the section when it drifts.
+- Failure caution now fades with age: the failure streak penalty decays on the same 12-hour delay and 3-day half-life as the rate, so an old failure stops dragging the score forever while a fresh one still counts.
+- Post-action verification: after an action reports ok, the agent checks the matching real repo check again and records a loss if that check still fails.
+
+### Changed
+- Decision rules: the README agent section sync runs after the README Files list as low-priority housekeeping.
+- `write_round_notes` and the README Repo agent section describe the new check, action, fading caution and post-action verification.
+- Tests: new tests for fading failure caution, post-action verification and the README agent section sync.
+
 ## 1.9.0 — 2026-12-31
 
 ### Added

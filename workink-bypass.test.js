@@ -706,6 +706,7 @@ test('userscript exports the shared agent contract', () => {
     'hitRate',
     'recentHitRate',
     'streakOf',
+    'streakCaution',
     'staleFactor',
     'isBlocked',
     'isCooledDown',
@@ -1157,6 +1158,95 @@ test('agent failure streak penalty compounds and resets on success', () => {
   assert.equal(ranked[0].streak, 0);
   assert.equal(ranked[0].caution, false);
   assert.equal(ranked[0].score, core.scoreCandidate(0.9, ranked[0].learned_rate));
+});
+
+test('agent failure caution fades with age', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('fix_docs', 0.9, 'docs');
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:00Z');
+  const soon = '2026-12-29T21:00:00Z';
+  const later = '2027-01-02T08:00:00Z';
+  assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', soon), 0.85);
+  assert.equal(core.staleFactor(memory, 'fix_docs', later), 0.5);
+  assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', later), 0.925);
+  const rankedSoon = core.rankCandidates([candidate], memory, { now: soon });
+  assert.equal(
+    rankedSoon[0].score,
+    Math.round(core.scoreCandidate(0.9, rankedSoon[0].learned_rate) * 0.85 * 10000) / 10000
+  );
+  const rankedLater = core.rankCandidates([candidate], memory, { now: later });
+  assert.equal(
+    rankedLater[0].score,
+    Math.round(core.scoreCandidate(0.9, rankedLater[0].learned_rate) * 0.925 * 10000) / 10000
+  );
+  assert.ok(rankedLater[0].score > rankedSoon[0].score);
+
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:01Z');
+  assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', '2026-12-29T20:10:00Z', true), 0.85);
+  assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', '2027-01-02T08:00:01Z', true), 0.925);
+  assert.ok(Math.abs(core.streakCaution(memory, 'fix_docs', 'other', '2026-12-29T20:10:00Z') - 0.7225) < 1e-9);
+});
+
+test('agent verifies action results and learns from a failed check', () => {
+  let memory = core.createMemory();
+  let acts = 0;
+  const candidate = fakeCandidate('fix_docs', 0.9, 'docs');
+  const makeAgent = (verdict) =>
+    core.createAgent({
+      observe: () => ({ checks: [{ name: 'docs_readme', ok: false, detail: 'still broken' }] }),
+      rules: () => [candidate],
+      actions: {
+        fix_docs: () => {
+          acts += 1;
+          return { ok: true, changed: ['README.md'], detail: 'claimed fix' };
+        },
+      },
+      verify: () => verdict,
+      loadMemory: () => memory,
+      saveMemory: (next) => {
+        memory = next;
+      },
+      now: () => '2026-12-29T20:00:00Z',
+    });
+  const first = makeAgent({ ok: false, detail: 'docs_readme still fails' }).run_cycle();
+  assert.equal(acts, 1);
+  assert.equal(first.result.ok, false);
+  assert.match(first.result.detail, /verification failed: docs_readme still fails/);
+  assert.match(first.result.detail, /claimed fix/);
+  assert.deepEqual(first.result.changed, ['README.md']);
+  assert.equal(memory.stats.fix_docs.losses, 1);
+  assert.equal(memory.stats.fix_docs.wins, 0);
+  assert.equal(memory.history[0].ok, false);
+  assert.equal(first.report_line, 'agent: Fix fix_docs · hit rate 0% (0/1) · 0 blocked');
+
+  const second = makeAgent({ ok: false, detail: 'docs_readme still fails' }).run_cycle();
+  assert.equal(second.result.ok, false);
+  assert.equal(memory.blocked.length, 1);
+  assert.equal(memory.blocked[0].kind, 'fix_docs');
+  assert.equal(memory.blocked[0].failures, 2);
+  assert.match(memory.blocked[0].detail, /verification failed: docs_readme still fails/);
+
+  const third = makeAgent({ ok: false, detail: 'docs_readme still fails' }).run_cycle();
+  assert.equal(third.chosen, null);
+  assert.equal(third.skipped_blocked.length, 1);
+
+  let okMemory = core.createMemory();
+  const passing = core.createAgent({
+    observe: () => ({ checks: [{ name: 'docs_readme', ok: true, detail: 'fixed' }] }),
+    rules: () => [candidate],
+    actions: { fix_docs: () => ({ ok: true, changed: ['README.md'], detail: 'fixed docs' }) },
+    verify: () => ({ ok: true, detail: 'docs_readme passes' }),
+    loadMemory: () => okMemory,
+    saveMemory: (next) => {
+      okMemory = next;
+    },
+    now: () => '2026-12-29T20:00:00Z',
+  });
+  const okReport = passing.run_cycle();
+  assert.equal(okReport.result.ok, true);
+  assert.equal(okReport.result.detail, 'fixed docs');
+  assert.equal(okMemory.stats.fix_docs.wins, 1);
+  assert.equal(okMemory.history[0].ok, true);
 });
 
 test('agent cooldown blocks a failed action, then allows one retry with a longer cooldown', () => {
@@ -1982,6 +2072,55 @@ test('real CLI syncs the README Files list with the repo files', () => {
   }
 });
 
+test('real CLI syncs the README Repo agent section with the CLI text', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const readmePath = path.join(dir, 'README.md');
+    const original = fs.readFileSync(readmePath, 'utf8');
+    const stale = 'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.';
+    const broken = original.replace(stale, 'Old agent notes that no longer match the CLI text.');
+    assert.notEqual(broken, original);
+    fs.writeFileSync(readmePath, broken);
+
+    const first = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(first.chosen.kind, 'write_round_notes');
+    const second = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(second.chosen.kind, 'update_research_index');
+    let dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    if (dry.chosen.kind === 'fix_files_list') {
+      const filesFix = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+      assert.equal(filesFix.chosen.kind, 'fix_files_list');
+      assert.equal(filesFix.result.ok, true);
+      dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    }
+    const beforeSync = fs.readFileSync(readmePath, 'utf8');
+    assert.ok(beforeSync.includes('Old agent notes that no longer match the CLI text.'));
+    assert.equal(dry.chosen.kind, 'sync_agent_section');
+    assert.equal(dry.result, null);
+    const sectionCheck = dry.observation.checks.find((check) => check.name === 'docs_agent_section');
+    assert.equal(sectionCheck.ok, false);
+    assert.match(sectionCheck.detail, /differs at line/);
+    assert.equal(fs.readFileSync(readmePath, 'utf8'), beforeSync);
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'sync_agent_section');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('README.md'), true);
+    const next = fs.readFileSync(readmePath, 'utf8');
+    assert.equal(next.includes('Old agent notes that no longer match the CLI text.'), false);
+    assert.ok(next.includes(stale));
+    assert.match(next, /^## Files$/m);
+
+    const after = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const okCheck = after.observation.checks.find((check) => check.name === 'docs_agent_section');
+    assert.equal(okCheck.ok, true);
+    assert.match(okCheck.detail, /matches the CLI section text/);
+    assert.equal(after.chosen, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('real CLI adds the CI check workflow and leaves custom workflows alone', () => {
   const dir = copyRepoToTemp();
   try {
@@ -2061,7 +2200,7 @@ test('real CLI documents the agent actions in README', () => {
     const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     const afterCheck = after.observation.checks.find((check) => check.name === 'docs_agent_actions');
     assert.equal(afterCheck.ok, true);
-    assert.match(afterCheck.detail, /README lists all 14 agent actions/);
+    assert.match(afterCheck.detail, /README lists all 15 agent actions/);
 
     const partial = original.replace(/^- `fix_files_list` — .*\n/m, '');
     assert.notEqual(partial, original);

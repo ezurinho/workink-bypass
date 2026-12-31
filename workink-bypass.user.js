@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.9.0
+// @version      1.10.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.9.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.10.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -933,6 +933,20 @@
       return Math.max(kindStreak, ctxStreak);
     }
 
+    function streakCaution(memory, kind, context, now, flatPenalty) {
+      var stats = memory && isObject(memory.stats) ? memory.stats : {};
+      var stat = stats[kind];
+      var kindStreak = stat ? toCount(stat.streak) : 0;
+      var ctxStat = contextStat(memory, kind, context);
+      var ctxStreak = ctxStat ? toCount(ctxStat.streak) : 0;
+      var streak = Math.max(kindStreak, ctxStreak);
+      if (streak <= 0) return 1;
+      var last = kindStreak >= ctxStreak ? (stat ? stat.last : null) : (ctxStat ? ctxStat.last : null);
+      var base = flatPenalty ? STREAK_PENALTY : streakPenalty(streak);
+      var decay = staleDecay(last, now);
+      return 1 - (1 - base) * decay;
+    }
+
     function isBlocked(memory, candidate, now) {
       if (!candidate) return false;
       var kind = String(candidate.kind || '');
@@ -1114,8 +1128,9 @@
           var retry = isCooledDown(mem, { kind: kind, context: context }, now);
           var streak = streakOf(mem, kind, context);
           var stale = staleFactor(mem, kind, now) < 1;
+          var cautionFactor = streakCaution(mem, kind, context, now, blockedNow);
           var score = scoreCandidate(base, learned);
-          if (streak > 0) score = round4(score * (blockedNow ? STREAK_PENALTY : streakPenalty(streak)));
+          if (streak > 0) score = round4(score * cautionFactor);
           if (retry) score = round4(score * EXPLORE_PENALTY);
           return {
             id: String(item.id || kind + ':' + context),
@@ -1389,6 +1404,24 @@
             });
             actOptions.observation = observation;
             result = act(chosen, actOptions);
+            if (result && result.ok && typeof options.verify === 'function') {
+              var verdict = null;
+              try {
+                verdict = options.verify(chosen, result, observation);
+              } catch (err) {
+                verdict = { ok: false, detail: 'verification error: ' + String(err && err.message ? err.message : err) };
+              }
+              if (verdict && verdict.ok === false) {
+                result = {
+                  ok: false,
+                  changed: result.changed,
+                  detail:
+                    'verification failed: ' +
+                    String(verdict.detail || 'the check still fails') +
+                    (result.detail ? ' (' + result.detail + ')' : ''),
+                };
+              }
+            }
             memory = learnMemory(loadMemory(), chosen, result, ts);
           }
           memory = recordCycle(memory, observation, ts, chosen, result);
@@ -1837,6 +1870,7 @@
       hitRate: hitRate,
       recentHitRate: recentHitRate,
       streakOf: streakOf,
+      streakCaution: streakCaution,
       isBlocked: isBlocked,
       isCooledDown: isCooledDown,
       cooldownMs: cooldownMs,
