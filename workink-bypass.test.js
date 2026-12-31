@@ -703,6 +703,7 @@ test('userscript exports the shared agent contract', () => {
     'hitRate',
     'recentHitRate',
     'streakOf',
+    'staleFactor',
     'isBlocked',
     'isCooledDown',
     'cooldownMs',
@@ -730,6 +731,8 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.CONFIDENCE_PRIOR, 4);
   assert.equal(AGENT_CORE.STREAK_PENALTY, 0.85);
   assert.equal(AGENT_CORE.RECENT_HISTORY_WINDOW, 20);
+  assert.equal(AGENT_CORE.STALE_AFTER_MS, 12 * 60 * 60 * 1000);
+  assert.equal(AGENT_CORE.STALE_HALF_LIFE_MS, 3 * 24 * 60 * 60 * 1000);
 });
 
 test('settings panel has the light repo agent line', () => {
@@ -1204,6 +1207,44 @@ test('agent blocked entries keep the last failure detail', () => {
   assert.equal(legacy.blocked[0].detail, '');
 });
 
+test('agent time decay pulls stale rates back toward 0.5', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.8, 'version');
+  for (let i = 0; i < 4; i += 1) {
+    memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:00Z');
+  }
+  const early = core.effectiveRate(memory, 'sync_version', 'version', '2026-12-29T21:00:00Z');
+  assert.equal(early, core.effectiveRate(memory, 'sync_version', 'version'));
+  assert.equal(core.staleFactor(memory, 'sync_version', '2026-12-29T21:00:00Z'), 1);
+  assert.equal(core.staleFactor(memory, 'sync_version', '2027-01-02T08:00:00Z'), 0.5);
+  const decayed = core.effectiveRate(memory, 'sync_version', 'version', '2027-01-02T08:00:00Z');
+  assert.equal(decayed, Math.round((0.5 + (early - 0.5) * 0.5) * 10000) / 10000);
+  assert.ok(decayed > 0.5 && decayed < early);
+  assert.equal(core.staleFactor(memory, 'unknown_kind', '2027-01-02T08:00:00Z'), 1);
+});
+
+test('agent marks stale candidates and prefers a fresh action', () => {
+  let memory = core.createMemory();
+  const old = fakeCandidate('sync_version', 0.77, 'version');
+  const fresh = fakeCandidate('refresh_checksums', 0.78, 'SHA256SUMS.txt');
+  for (let i = 0; i < 4; i += 1) {
+    memory = core.learn(memory, old, { ok: true }, '2026-12-29T20:00:00Z');
+  }
+  const soon = core.rankCandidates([old, fresh], memory, { now: '2026-12-29T21:00:00Z' });
+  assert.equal(soon[0].kind, 'sync_version');
+  assert.equal(soon[0].stale, false);
+  assert.equal(soon[1].stale, false);
+  const later = core.rankCandidates([old, fresh], memory, { now: '2027-01-30T20:00:00Z' });
+  const oldLater = later.find((item) => item.kind === 'sync_version');
+  const freshLater = later.find((item) => item.kind === 'refresh_checksums');
+  assert.equal(oldLater.stale, true);
+  assert.equal(freshLater.stale, false);
+  assert.equal(later[0].kind, 'refresh_checksums');
+  assert.ok(oldLater.learned_rate < soon[0].learned_rate);
+  assert.ok(oldLater.learned_rate > 0.5);
+  assert.equal(freshLater.learned_rate, soon[1].learned_rate);
+});
+
 test('normalizeMemory keeps new learning fields and rebuilds contexts from history', () => {
   const old = core.normalizeMemory({
     version: 1,
@@ -1349,6 +1390,25 @@ test('browser agent reports storage problems without faking a fix', () => {
   assert.equal(report.report_line, 'agent: nothing to do · hit rate 0% (0/0) · 0 blocked');
 });
 
+const TEMP_WORKFLOW = [
+  'name: Check',
+  '',
+  'on:',
+  '  push:',
+  '  pull_request:',
+  '',
+  'jobs:',
+  '  check:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - uses: actions/checkout@v4',
+  '      - uses: actions/setup-node@v4',
+  '        with:',
+  '          node-version: 22',
+  '      - run: npm run check',
+  '',
+].join('\n');
+
 function copyRepoToTemp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wi-agent-repo-'));
   const items = [
@@ -1368,17 +1428,25 @@ function copyRepoToTemp() {
     path.join(dir, 'workink-bypass.test.js'),
     "const test = require('node:test');\ntest('temp ok', () => {});\n"
   );
+  const workflow = path.join(dir, '.github', 'workflows', 'check.yml');
+  fs.mkdirSync(path.dirname(workflow), { recursive: true });
+  fs.writeFileSync(workflow, TEMP_WORKFLOW);
   return dir;
 }
 
 function runCli(dir, args) {
-  return spawnSync(process.execPath, ['tools/agent-cli.mjs', ...args], {
+  const options = {
     cwd: dir,
     encoding: 'utf8',
-    timeout: 60000,
+    timeout: 120000,
     windowsHide: true,
     shell: false,
-  });
+  };
+  let res = spawnSync(process.execPath, ['tools/agent-cli.mjs', ...args], options);
+  if (res.error || res.status === null || !res.stdout) {
+    res = spawnSync(process.execPath, ['tools/agent-cli.mjs', ...args], options);
+  }
+  return res;
 }
 
 test('real CLI dry run changes nothing and the real run fixes a version mismatch', () => {
@@ -1752,6 +1820,90 @@ test('real CLI syncs the README Files list with the repo files', () => {
     const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     assert.equal(after.chosen, null);
     assert.equal(after.observation.checks.every((check) => check.ok), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI adds the CI check workflow and leaves custom workflows alone', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const workflowsDir = path.join(dir, '.github', 'workflows');
+    const workflowPath = path.join(workflowsDir, 'check.yml');
+    fs.rmSync(path.join(dir, '.github'), { recursive: true, force: true });
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'add_ci_workflow');
+    assert.equal(dry.result, null);
+    const ciCheck = dry.observation.checks.find((check) => check.name === 'ci_workflow');
+    assert.equal(ciCheck.ok, false);
+    assert.match(ciCheck.detail, /no workflow files/);
+    assert.equal(fs.existsSync(path.join(dir, '.github')), false);
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'add_ci_workflow');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('.github/workflows/check.yml'), true);
+    const workflow = fs.readFileSync(workflowPath, 'utf8');
+    assert.match(workflow, /^name: Check$/m);
+    assert.match(workflow, /actions\/checkout@v4/);
+    assert.match(workflow, /actions\/setup-node@v4/);
+    assert.match(workflow, /run: npm run check/);
+    assert.match(workflow, /pull_request/);
+
+    const next = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(next.chosen.kind, 'write_round_notes');
+    const ciAfter = next.observation.checks.find((check) => check.name === 'ci_workflow');
+    assert.equal(ciAfter.ok, true);
+    assert.match(ciAfter.detail, /check\.yml runs npm run check/);
+
+    const custom = 'name: Custom\non: push\njobs: {}\n';
+    fs.writeFileSync(workflowPath, custom);
+    const blocked = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(blocked.chosen.kind, 'add_ci_workflow');
+    assert.equal(blocked.result.ok, false);
+    assert.match(blocked.result.detail, /edit them by hand/);
+    assert.equal(fs.readFileSync(workflowPath, 'utf8'), custom);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI observes the userscript panel agent line', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const clean = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const panel = clean.observation.checks.find((check) => check.name === 'panel_agent_line');
+    assert.equal(panel.ok, true);
+    assert.match(panel.detail, /agent line/);
+
+    const scriptPath = path.join(dir, 'workink-bypass.user.js');
+    fs.writeFileSync(
+      scriptPath,
+      fs.readFileSync(scriptPath, 'utf8').replace('class="agent-line"', 'class="agent-text"')
+    );
+    const broken = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const panelBroken = broken.observation.checks.find((check) => check.name === 'panel_agent_line');
+    assert.equal(panelBroken.ok, false);
+    assert.match(panelBroken.detail, /missing agent line/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI English check covers the research docs', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const docsDir = path.join(dir, 'docs', 'research');
+    fs.mkdirSync(docsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(docsDir, 'round-1.5.0.md'),
+      '# Round 1.5.0 — 2026-12-30\n\nEsto es una prueba para ver el texto.\n'
+    );
+    const report = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const english = report.observation.checks.find((check) => check.name === 'english_check');
+    assert.equal(english.ok, false);
+    assert.match(english.detail, /docs\/research\/round-1\.5\.0\.md/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

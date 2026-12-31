@@ -29,6 +29,8 @@
   var EXPLORE_PENALTY = 0.5;
   var STREAK_PENALTY = 0.85;
   var RECENT_HISTORY_WINDOW = 20;
+  var STALE_AFTER_MS = 12 * 60 * 60 * 1000;
+  var STALE_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
 
   var BROWSER_KEYS = {
     config: 'wi-bypass-config',
@@ -322,12 +324,31 @@
     return 0.5;
   }
 
-  function effectiveRate(memory, kind, context) {
+  function staleDecay(last, now) {
+    var lastMs = parseTime(last);
+    var nowMs = parseTime(now);
+    if (!Number.isFinite(lastMs) || !Number.isFinite(nowMs)) return 1;
+    var age = nowMs - lastMs;
+    if (age <= STALE_AFTER_MS) return 1;
+    return Math.pow(0.5, (age - STALE_AFTER_MS) / STALE_HALF_LIFE_MS);
+  }
+
+  function staleFactor(memory, kind, now) {
+    var stats = memory && isObject(memory.stats) ? memory.stats : {};
+    var stat = stats[kind];
+    if (!stat) return 1;
+    return round4(staleDecay(stat.last, now));
+  }
+
+  function effectiveRate(memory, kind, context, now) {
     var kindRate = rate(memory, kind);
     var ctxRate = contextRate(memory, kind, context);
     var baseRate = (1 - CONTEXT_WEIGHT) * kindRate + CONTEXT_WEIGHT * ctxRate;
     var recent = recentRate(memory, kind);
-    return round4((1 - RECENCY_WEIGHT) * baseRate + RECENCY_WEIGHT * recent);
+    var blended = (1 - RECENCY_WEIGHT) * baseRate + RECENCY_WEIGHT * recent;
+    var decay = staleDecay(memory && isObject(memory.stats) && memory.stats[kind] ? memory.stats[kind].last : null, now);
+    if (decay < 1) blended = 0.5 + (blended - 0.5) * decay;
+    return round4(blended);
   }
 
   function confidence(memory, kind) {
@@ -516,9 +537,10 @@
         var kind = String(item.kind || '');
         var context = contextOf(item);
         var base = clamp01(item.base);
-        var learned = effectiveRate(mem, kind, context);
+        var learned = effectiveRate(mem, kind, context, now);
         var retry = isCooledDown(mem, { kind: kind, context: context }, now);
         var streak = streakOf(mem, kind, context);
+        var stale = staleFactor(mem, kind, now) < 1;
         var score = scoreCandidate(base, learned);
         if (streak > 0) score = round4(score * STREAK_PENALTY);
         if (retry) score = round4(score * EXPLORE_PENALTY);
@@ -534,6 +556,7 @@
           confidence: round4(confidence(mem, kind)),
           streak: streak,
           caution: streak > 0,
+          stale: stale,
           retry: retry,
           expected: String(item.expected || ''),
         };
@@ -1220,12 +1243,15 @@
     CONFIDENCE_PRIOR: CONFIDENCE_PRIOR,
     STREAK_PENALTY: STREAK_PENALTY,
     RECENT_HISTORY_WINDOW: RECENT_HISTORY_WINDOW,
+    STALE_AFTER_MS: STALE_AFTER_MS,
+    STALE_HALF_LIFE_MS: STALE_HALF_LIFE_MS,
     BROWSER_KEYS: BROWSER_KEYS,
     createMemory: createMemory,
     normalizeMemory: normalizeMemory,
     rate: rate,
     contextRate: contextRate,
     recentRate: recentRate,
+    staleFactor: staleFactor,
     effectiveRate: effectiveRate,
     confidence: confidence,
     hitRate: hitRate,

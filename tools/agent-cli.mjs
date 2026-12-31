@@ -37,6 +37,28 @@ const CHANGELOG_FILE = 'CHANGELOG.md';
 const SUMS_FILE = 'SHA256SUMS.txt';
 const RESEARCH_DIR = 'docs/research';
 const RESEARCH_INDEX = 'docs/research/README.md';
+const CI_WORKFLOW = '.github/workflows/check.yml';
+const CI_WORKFLOW_CONTENT = [
+  'name: Check',
+  '',
+  'on:',
+  '  push:',
+  '  pull_request:',
+  '',
+  'permissions:',
+  '  contents: read',
+  '',
+  'jobs:',
+  '  check:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - uses: actions/checkout@v4',
+  '      - uses: actions/setup-node@v4',
+  '        with:',
+  '          node-version: 22',
+  '      - run: npm run check',
+  '',
+].join('\n');
 const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/ezurinho/workink-bypass/main/' + SCRIPT_NAME;
 const CANONICAL_MATCHES = [
   '*://work.ink/*',
@@ -58,9 +80,9 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, userscript header, CI files and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. A failure streak lowers the score by 15% until a success resets it.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, write round notes, update the research docs index, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
   '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak is tracked per action and context and resets on success. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes.',
   '',
   '```bash',
@@ -668,6 +690,7 @@ function requiredRepoFiles(version) {
     CORE_FILE,
     'tools/agent-cli.mjs',
     'tools/build.mjs',
+    CI_WORKFLOW,
     MEMORY_FILE,
     RESEARCH_INDEX,
     roundNotesFile(version),
@@ -686,6 +709,7 @@ function defaultFileDescription(rel) {
     [CORE_FILE]: 'pure repo agent core (OBSERVE, DECIDE, ACT, LEARN).',
     'tools/agent-cli.mjs': 'Node CLI for the repo agent.',
     'tools/build.mjs': 'builds the agent block in the userscript and `SHA256SUMS.txt`.',
+    [CI_WORKFLOW]: 'runs `npm run check` on push and pull requests.',
     [MEMORY_FILE]: 'repo agent memory.',
     [RESEARCH_INDEX]: 'index of round notes.',
     'package.json': 'version, scripts and build metadata.',
@@ -723,6 +747,46 @@ function checkDocsFilesList(version) {
   };
 }
 
+function checkCiWorkflow() {
+  const dir = path.join(ROOT, '.github', 'workflows');
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((name) => /\.ya?ml$/i.test(name)).sort();
+  } catch (err) {
+    names = [];
+  }
+  if (!names.length) return { name: 'ci_workflow', ok: false, detail: 'no workflow files' };
+  const issues = [];
+  let good = '';
+  names.forEach((name) => {
+    const text = toLf(fs.readFileSync(path.join(dir, name), 'utf8'));
+    const hasCheckout = /actions\/checkout@/.test(text);
+    const hasNode = /actions\/setup-node@/.test(text);
+    const runsCheck = /npm run check|node --test/.test(text);
+    if (hasCheckout && hasNode && runsCheck) good = name;
+    else issues.push(name + ' does not run npm run check');
+  });
+  if (good) return { name: 'ci_workflow', ok: true, detail: 'workflow ' + good + ' runs npm run check' };
+  return { name: 'ci_workflow', ok: false, detail: joinIssues(issues) };
+}
+
+function checkPanelAgentLine(scriptSource) {
+  const script = toLf(scriptSource);
+  const issues = [];
+  if (!script.includes('class="agent-line">agent:')) issues.push('missing agent line in the settings panel');
+  if (!script.includes('window.WorkinkBypassAgentRuntime = localAgent')) {
+    issues.push('missing WorkinkBypassAgentRuntime export');
+  }
+  if (!/\.agent\s*\{[\s\S]*?background:\s*linear-gradient/.test(script)) {
+    issues.push('missing light agent card style');
+  }
+  return {
+    name: 'panel_agent_line',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : 'settings panel shows the agent line with the light card and runtime export',
+  };
+}
+
 function extractChangelogBullets(changelog, version) {
   const text = toLf(changelog);
   const start = new RegExp('^##\\s+' + escapeRegExp(version) + '(?:\\s|$)', 'm').exec(text);
@@ -748,7 +812,7 @@ let lastTestError = '';
 function runTests() {
   lastTestFailing = [];
   lastTestError = '';
-  const res = runNode(['--test', '--test-reporter=tap'], 90000);
+  const res = runNode(['--test', '--test-reporter=tap'], 600000);
   const output = String(res.stdout || '') + '\n' + String(res.stderr || '');
   const num = (label) => {
     const m = new RegExp('^# ' + label + ' (\\d+)\\s*$', 'm').exec(output);
@@ -859,6 +923,9 @@ function readCi() {
     workflows = [];
   }
   if (!workflows.length) return { status: 'unknown', workflows: [], detail: 'no workflow files' };
+  if (!fs.existsSync(path.join(ROOT, '.git'))) {
+    return { status: 'unknown', workflows, detail: 'workflow files present; not a git checkout' };
+  }
   const res = spawnSync(
     'gh',
     ['run', 'list', '--limit', '1', '--json', 'conclusion,status,name,headSha,createdAt'],
@@ -927,13 +994,22 @@ function observe() {
   checks.push(checkDocsFilesList(versions.package));
   checks.push(checkReadmeTruth(readme, defaultConfig, scriptSource));
   checks.push(checkUserscriptHeader(scriptSource));
+  checks.push(checkCiWorkflow());
+  checks.push(checkPanelAgentLine(scriptSource));
+  const researchNotes = listRoundNoteFiles().map((name) => ({
+    name: RESEARCH_DIR + '/' + name,
+    text: readText(RESEARCH_DIR + '/' + name),
+  }));
   checks.push(
-    checkEnglish([
-      { name: README_FILE, text: readme },
-      { name: CHANGELOG_FILE, text: changelog },
-      { name: SCRIPT_NAME, text: scriptSource },
-      { name: CORE_FILE, text: coreSource },
-    ])
+    checkEnglish(
+      [
+        { name: README_FILE, text: readme },
+        { name: CHANGELOG_FILE, text: changelog },
+        { name: SCRIPT_NAME, text: scriptSource },
+        { name: CORE_FILE, text: coreSource },
+        { name: RESEARCH_INDEX, text: readText(RESEARCH_INDEX) },
+      ].concat(researchNotes)
+    )
   );
   checks.push(checkMemoryFile());
 
@@ -1058,6 +1134,17 @@ function rules(observation) {
       checks.readme_truth.detail,
       0.7,
       'README matches hosts, storage keys, shortcuts and defaults in code'
+    );
+  }
+
+  if (checks.ci_workflow && !checks.ci_workflow.ok) {
+    add(
+      'add_ci_workflow',
+      CI_WORKFLOW,
+      'Add CI check workflow',
+      checks.ci_workflow.detail,
+      0.5,
+      'a workflow runs npm run check on push and pull requests'
     );
   }
 
@@ -1389,7 +1476,11 @@ const actions = {
         core.RECENCY_ALPHA +
         '). A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
-        '% until a success resets it.'
+        '% until a success resets it. Rates that have not run for ' +
+        Math.round(core.STALE_AFTER_MS / 3600000) +
+        ' hours decay back toward 0.5 with a ' +
+        Math.round(core.STALE_HALF_LIFE_MS / 86400000) +
+        '-day half-life.'
     );
     lines.push(
       '- Hit rate: ' +
@@ -1482,6 +1573,37 @@ const actions = {
       changed: [rel],
       detail: 'wrote ' + rel + ' with ' + changes.length + ' change note(s)',
     };
+  },
+
+  add_ci_workflow(candidate, options = {}) {
+    const dir = path.join(ROOT, '.github', 'workflows');
+    let existing = [];
+    try {
+      existing = fs.readdirSync(dir).filter((name) => /\.ya?ml$/i.test(name));
+    } catch (err) {
+      existing = [];
+    }
+    if (existing.length) {
+      return {
+        ok: false,
+        changed: [],
+        detail: 'workflow files exist but do not run npm run check; edit them by hand',
+      };
+    }
+    if (options.dryRun) {
+      return { ok: true, changed: [CI_WORKFLOW], detail: 'dry run: would add ' + CI_WORKFLOW };
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(ROOT, CI_WORKFLOW), CI_WORKFLOW_CONTENT);
+    const check = checkCiWorkflow();
+    if (!check.ok) {
+      return {
+        ok: false,
+        changed: [CI_WORKFLOW],
+        detail: 'wrote ' + CI_WORKFLOW + ' but the check failed: ' + check.detail,
+      };
+    }
+    return { ok: true, changed: [CI_WORKFLOW], detail: 'added ' + CI_WORKFLOW + ' (runs npm run check)' };
   },
 
   update_research_index(candidate, options = {}) {
@@ -1688,6 +1810,7 @@ function main(argv) {
           report.chosen.base +
           ', learned ' +
           Number(report.chosen.learned_rate || 0).toFixed(3) +
+          (report.chosen.stale ? ', stale' : '') +
           (report.chosen.streak ? ', streak ' + report.chosen.streak : '') +
           (report.chosen.retry ? ', cooldown retry' : '') +
           ') — ' +

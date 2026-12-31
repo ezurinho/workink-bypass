@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.0 — 2026-12-30
+
+### Added
+- Time-aware learning: an action rate that has not run for 12 hours decays back toward 0.5 with a 3-day half-life, so old results lose weight and fresh outcomes win. Ranked candidates carry a `stale` flag.
+- New check `ci_workflow` and action `add_ci_workflow`: the agent adds `.github/workflows/check.yml` (runs `npm run check` on push and pull requests) and leaves custom workflows for a human.
+- New check `panel_agent_line`: verifies the userscript settings panel still has the agent line, the light card style and the `WorkinkBypassAgentRuntime` export.
+- The English check now also covers `docs/research/README.md` and every round note.
+
+### Changed
+- Decision rules: the CI workflow action runs before round notes; the README Files list now also tracks the CI workflow file.
+- Round notes written by the agent describe the time-decay rule; `run` shows `, stale` on a decayed choice.
+- README repo agent section describes the new checks, action and time-aware learning.
+- Tests: new tests for time decay, stale ranking, the CI workflow action, the panel line check and the wider English check.
+
 ## 1.5.0 — 2026-12-30
 
 ### Added
