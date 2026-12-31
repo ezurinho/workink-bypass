@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.7.0
+// @version      1.8.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.7.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.8.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -803,9 +803,13 @@
       return (wins + 1) / (wins + losses + 2);
     }
 
-    function contextRate(memory, kind, context) {
+    function contextStat(memory, kind, context) {
       var map = memory && isObject(memory.contexts) && isObject(memory.contexts[kind]) ? memory.contexts[kind] : null;
-      var stat = map ? map[contextOf({ context: context })] : null;
+      return map ? map[contextOf({ context: context })] || null : null;
+    }
+
+    function contextRate(memory, kind, context) {
+      var stat = contextStat(memory, kind, context);
       var wins = stat ? toCount(stat.wins) : 0;
       var losses = stat ? toCount(stat.losses) : 0;
       return (wins + 1) / (wins + losses + 2);
@@ -839,20 +843,22 @@
     }
 
     function contextTries(memory, kind, context) {
-      var map = memory && isObject(memory.contexts) && isObject(memory.contexts[kind]) ? memory.contexts[kind] : null;
-      var stat = map ? map[contextOf({ context: context })] : null;
+      var stat = contextStat(memory, kind, context);
       return stat ? toCount(stat.tries) : 0;
     }
 
-    function contextWeight(memory, kind, context) {
-      var tries = contextTries(memory, kind, context);
-      return CONTEXT_WEIGHT * ((tries + 1) / (tries + 2));
+    function contextWeight(memory, kind, context, now) {
+      var stat = contextStat(memory, kind, context);
+      var tries = stat ? toCount(stat.tries) : 0;
+      var weight = CONTEXT_WEIGHT * ((tries + 1) / (tries + 2));
+      if (!tries) return weight;
+      return weight * staleDecay(stat.last, now);
     }
 
     function effectiveRate(memory, kind, context, now) {
       var kindRate = rate(memory, kind);
       var ctxRate = contextRate(memory, kind, context);
-      var weight = contextWeight(memory, kind, context);
+      var weight = contextWeight(memory, kind, context, now);
       var baseRate = (1 - weight) * kindRate + weight * ctxRate;
       var recent = recentRate(memory, kind);
       var blended = (1 - RECENCY_WEIGHT) * baseRate + RECENCY_WEIGHT * recent;
@@ -999,6 +1005,7 @@
                 cstat.tries / (cstat.tries + CONFIDENCE_PRIOR),
                 contextStreaks
               );
+              contexts[context].weight = round4(contextWeight(mem, kind, context));
             });
           entry.contexts = contexts;
           perKind[kind] = entry;
@@ -1065,6 +1072,12 @@
       return round4(b * (0.25 + 0.75 * r));
     }
 
+    function streakPenalty(streak) {
+      var count = toCount(streak);
+      if (count <= 0) return 1;
+      return Math.pow(STREAK_PENALTY, Math.min(count, 4));
+    }
+
     function rankCandidates(candidates, memory, options) {
       var mem = normalizeMemory(memory);
       var opts = options || {};
@@ -1076,11 +1089,12 @@
           var context = contextOf(item);
           var base = clamp01(item.base);
           var learned = effectiveRate(mem, kind, context, now);
+          var blockedNow = isBlocked(mem, { kind: kind, context: context }, now);
           var retry = isCooledDown(mem, { kind: kind, context: context }, now);
           var streak = streakOf(mem, kind, context);
           var stale = staleFactor(mem, kind, now) < 1;
           var score = scoreCandidate(base, learned);
-          if (streak > 0) score = round4(score * STREAK_PENALTY);
+          if (streak > 0) score = round4(score * (blockedNow ? STREAK_PENALTY : streakPenalty(streak)));
           if (retry) score = round4(score * EXPLORE_PENALTY);
           return {
             id: String(item.id || kind + ':' + context),
@@ -1804,6 +1818,7 @@
       summarizeMemory: summarizeMemory,
       formatReportLine: formatReportLine,
       scoreCandidate: scoreCandidate,
+      streakPenalty: streakPenalty,
       rankCandidates: rankCandidates,
       learn: learnMemory,
       createAgent: createAgent,

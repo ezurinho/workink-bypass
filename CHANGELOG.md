@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.8.0 — 2026-12-31
+
+### Added
+- New check `package_manifest` and action `fix_package_manifest`: verifies package.json name, version, license, author, repository, engines, scripts and key files, and repairs missing or wrong fields while keeping extra keys.
+- Context weight now fades with context age: a context that has not run for a while loses its weight, so the action kind rate leads again until fresh outcomes arrive.
+- Failure streak penalty now compounds: each failure in a row lowers the score by 15%, capped at 4 failures, and a success resets it.
+- `status` shows the context weight for each action context.
+
+### Changed
+- Decision rules: package.json repair runs after docs and before README truth.
+- README repo agent section describes the new check, action, context age weight and compounding streak penalty.
+- Tests: new tests for context age weight, compounding streak penalty and the package manifest action.
+
 ## 1.7.0 — 2026-12-30
 
 ### Added

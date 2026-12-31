@@ -60,6 +60,13 @@ const CI_WORKFLOW_CONTENT = [
   '',
 ].join('\n');
 const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/ezurinho/workink-bypass/main/' + SCRIPT_NAME;
+const GIT_REPO_URL = 'git+https://github.com/ezurinho/workink-bypass.git';
+const PACKAGE_REQUIRED_SCRIPTS = {
+  build: 'node tools/build.mjs',
+  check: 'node --check workink-bypass.user.js && node tools/build.mjs --check && node --test',
+  test: 'node --test',
+  agent: 'node tools/agent-cli.mjs run',
+};
 const CANONICAL_MATCHES = [
   '*://work.ink/*',
   '*://*.work.ink/*',
@@ -81,6 +88,7 @@ const ACTION_DESCRIPTIONS = {
   refresh_checksums: 'refresh SHA256SUMS.txt.',
   fix_docs: 'fix README and CHANGELOG docs.',
   fix_readme_truth: 'sync README hosts, keys, shortcuts and defaults with code.',
+  fix_package_manifest: 'repair package.json fields and scripts.',
   fix_userscript_header: 'fix userscript header metadata, update URLs and match rules.',
   add_ci_workflow: 'add the CI check workflow.',
   write_round_notes: 'write round notes for this version.',
@@ -95,10 +103,10 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence, so a new context leans on the kind rate first. A failure streak lowers the score by 15% until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix the userscript header, fix README truth, add the CI check workflow, write round notes, update the research docs index, document agent actions in README, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best) and confidence per action and context.',
+  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context.',
   '',
   '### Actions',
   '',
@@ -107,6 +115,7 @@ const REPO_AGENT_SECTION = [
   '- `refresh_checksums` — refresh SHA256SUMS.txt.',
   '- `fix_docs` — fix README and CHANGELOG docs.',
   '- `fix_readme_truth` — sync README hosts, keys, shortcuts and defaults with code.',
+  '- `fix_package_manifest` — repair package.json fields and scripts.',
   '- `fix_userscript_header` — fix userscript header metadata, update URLs and match rules.',
   '- `write_round_notes` — write round notes for this version.',
   '- `add_ci_workflow` — add the CI check workflow.',
@@ -841,6 +850,47 @@ function checkDocsAgentActions(readme) {
   };
 }
 
+function checkPackageManifest() {
+  let pkg;
+  try {
+    pkg = JSON.parse(readText('package.json'));
+  } catch (err) {
+    return { name: 'package_manifest', ok: false, detail: 'package.json is not valid JSON' };
+  }
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+    return { name: 'package_manifest', ok: false, detail: 'package.json is not a JSON object' };
+  }
+  const issues = [];
+  if (pkg.name !== 'workink-bypass') issues.push('name is not workink-bypass');
+  if (!/^\d+\.\d+\.\d+$/.test(String(pkg.version || ''))) issues.push('version is not semver');
+  if (pkg.private !== true) issues.push('private is not true');
+  if (typeof pkg.description !== 'string' || !pkg.description.trim()) issues.push('missing description');
+  if (pkg.license !== 'MIT') issues.push('license is not MIT');
+  if (pkg.author !== 'ezurinho') issues.push('author is not ezurinho');
+  const repoUrl =
+    pkg.repository && typeof pkg.repository === 'object' && !Array.isArray(pkg.repository) ? pkg.repository.url : '';
+  if (repoUrl !== GIT_REPO_URL) issues.push('repository url is not ' + GIT_REPO_URL);
+  const nodeEngine =
+    pkg.engines && typeof pkg.engines === 'object' && !Array.isArray(pkg.engines) ? pkg.engines.node : '';
+  if (typeof nodeEngine !== 'string' || !nodeEngine.trim()) issues.push('missing engines.node');
+  const scripts = pkg.scripts && typeof pkg.scripts === 'object' && !Array.isArray(pkg.scripts) ? pkg.scripts : {};
+  Object.keys(PACKAGE_REQUIRED_SCRIPTS).forEach((name) => {
+    const want = PACKAGE_REQUIRED_SCRIPTS[name];
+    const got = typeof scripts[name] === 'string' ? scripts[name] : '';
+    if (!got.includes(want)) issues.push('script ' + name + ' does not run ' + want);
+  });
+  ['workink-bypass.user.js', 'workink-bypass.test.js', 'src/agent.js', 'tools/agent-cli.mjs', 'tools/build.mjs'].forEach(
+    (rel) => {
+      if (!fs.existsSync(path.join(ROOT, rel))) issues.push('missing file ' + rel);
+    }
+  );
+  return {
+    name: 'package_manifest',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : 'package.json has name, version, scripts and metadata',
+  };
+}
+
 function checkCiWorkflow() {
   const dir = path.join(ROOT, '.github', 'workflows');
   let names = [];
@@ -1063,6 +1113,7 @@ function observe() {
   const checks = [];
 
   checks.push(checkVersionConsistency(versions));
+  checks.push(checkPackageManifest());
   checks.push(checkBuildFreshness(scriptSource));
   checks.push(Object.assign({ name: 'agent_core_syntax' }, checkSyntax(CORE_FILE)));
   checks.push(Object.assign({ name: 'userscript_syntax' }, checkSyntax(SCRIPT_NAME)));
@@ -1218,6 +1269,17 @@ function rules(observation) {
       parts.join('; '),
       0.75,
       'README and CHANGELOG docs checks pass'
+    );
+  }
+
+  if (checks.package_manifest && !checks.package_manifest.ok) {
+    add(
+      'fix_package_manifest',
+      'package.json',
+      'Repair package.json manifest',
+      checks.package_manifest.detail,
+      0.72,
+      'package.json has name, version, scripts and metadata'
     );
   }
 
@@ -1466,6 +1528,50 @@ const actions = {
     };
   },
 
+  fix_package_manifest(candidate, options = {}) {
+    let pkg;
+    try {
+      pkg = JSON.parse(readText('package.json'));
+    } catch (err) {
+      return { ok: false, changed: [], detail: 'package.json is not valid JSON; fix it by hand' };
+    }
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+      return { ok: false, changed: [], detail: 'package.json is not a JSON object; fix it by hand' };
+    }
+    const next = JSON.parse(JSON.stringify(pkg));
+    if (next.name !== 'workink-bypass') next.name = 'workink-bypass';
+    if (!/^\d+\.\d+\.\d+$/.test(String(next.version || ''))) next.version = '0.0.0';
+    if (next.private !== true) next.private = true;
+    if (typeof next.description !== 'string' || !next.description.trim()) {
+      next.description = 'Tampermonkey userscript that skips Work.ink ad steps and goes straight to the destination.';
+    }
+    if (next.license !== 'MIT') next.license = 'MIT';
+    if (next.author !== 'ezurinho') next.author = 'ezurinho';
+    if (!next.repository || typeof next.repository !== 'object' || Array.isArray(next.repository)) next.repository = {};
+    if (next.repository.type !== 'git') next.repository.type = 'git';
+    if (next.repository.url !== GIT_REPO_URL) next.repository.url = GIT_REPO_URL;
+    if (!next.engines || typeof next.engines !== 'object' || Array.isArray(next.engines)) next.engines = {};
+    if (typeof next.engines.node !== 'string' || !next.engines.node.trim()) next.engines.node = '>=22';
+    if (!next.scripts || typeof next.scripts !== 'object' || Array.isArray(next.scripts)) next.scripts = {};
+    Object.keys(PACKAGE_REQUIRED_SCRIPTS).forEach((name) => {
+      const want = PACKAGE_REQUIRED_SCRIPTS[name];
+      const got = typeof next.scripts[name] === 'string' ? next.scripts[name] : '';
+      if (!got.includes(want)) next.scripts[name] = want;
+    });
+    const nextText = JSON.stringify(next, null, 2) + '\n';
+    const currentText = readText('package.json');
+    if (nextText === currentText) return { ok: true, changed: [], detail: 'package manifest is already current' };
+    if (options.dryRun) {
+      return { ok: true, changed: ['package.json'], detail: 'dry run: would repair package.json fields and scripts' };
+    }
+    writeIfChanged('package.json', nextText);
+    const check = checkPackageManifest();
+    if (!check.ok) {
+      return { ok: false, changed: ['package.json'], detail: 'updated package.json but the check failed: ' + check.detail };
+    }
+    return { ok: true, changed: ['package.json'], detail: 'repaired package.json fields and scripts' };
+  },
+
   fix_userscript_header(candidate, options = {}) {
     const script = readText(SCRIPT_NAME);
     if (!script) return { ok: false, changed: [], detail: SCRIPT_NAME + ' is missing' };
@@ -1582,9 +1688,9 @@ const actions = {
         core.RECENCY_ALPHA +
         '). The context weight grows with context confidence up to ' +
         core.CONTEXT_WEIGHT +
-        ', so a new context leans on the kind rate first. A failure streak lowers the score by ' +
+        ' and fades when that context is stale, so a new or stale context leans on the kind rate first. A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
-        '% until a success resets it. Rates that have not run for ' +
+        '% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for ' +
         Math.round(core.STALE_AFTER_MS / 3600000) +
         ' hours decay back toward 0.5 with a ' +
         Math.round(core.STALE_HALF_LIFE_MS / 86400000) +
@@ -2060,7 +2166,9 @@ function main(argv) {
               ctx.recent.toFixed(3) +
               ', confidence ' +
               Math.round(ctx.confidence * 100) +
-              '%, streak ' +
+              '%, weight ' +
+              Number(ctx.weight || 0).toFixed(3) +
+              ', streak ' +
               ctx.streak +
               ', win streak ' +
               ctx.win_streak +
