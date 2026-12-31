@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.0 — 2026-12-31
+
+### Added
+- Context recency: once a context has 4 tries, its recent results (EMA) blend into the context rate, so a context that starts failing reacts faster.
+- New check `memory_health` and action `compact_agent_memory`: checks that stats tries match wins plus losses, contexts are clean, blocked entries are valid and history is well formed, and compacts the memory file while keeping valid data.
+
+### Changed
+- Decision rules: memory compaction runs right after memory repair and before the userscript rebuild.
+- The test cache ignores empty or crashed test runs, so the next cycle runs the tests again instead of caching a 0/0 failure.
+- `status` and round notes describe the context recency rule.
+- README repo agent section describes the new check, action and context recency.
+- Tests: new tests for context recency, memory health and the compact action.
+
 ## 1.8.0 — 2026-12-31
 
 ### Added

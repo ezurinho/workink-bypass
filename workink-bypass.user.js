@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.8.0
+// @version      1.9.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.8.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.9.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -522,6 +522,8 @@
     var COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
     var RECENCY_ALPHA = 0.35;
     var CONTEXT_WEIGHT = 0.5;
+    var CONTEXT_RECENCY_WEIGHT = 0.4;
+    var CONTEXT_RECENCY_MIN_TRIES = 4;
     var RECENCY_WEIGHT = 0.4;
     var CONFIDENCE_PRIOR = 4;
     var EXPLORE_PENALTY = 0.5;
@@ -855,9 +857,28 @@
       return weight * staleDecay(stat.last, now);
     }
 
+    function contextRecentRate(memory, kind, context) {
+      var stat = contextStat(memory, kind, context);
+      if (!stat) return 0.5;
+      if (Number.isFinite(Number(stat.ema))) return clamp01(Number(stat.ema));
+      var wins = toCount(stat.wins);
+      var losses = toCount(stat.losses);
+      if (wins + losses > 0) return (wins + 1) / (wins + losses + 2);
+      return 0.5;
+    }
+
+    function contextEffectiveRate(memory, kind, context) {
+      var stat = contextStat(memory, kind, context);
+      var tries = stat ? toCount(stat.tries) : 0;
+      var laplace = contextRate(memory, kind, context);
+      if (tries < CONTEXT_RECENCY_MIN_TRIES) return round4(laplace);
+      var recent = contextRecentRate(memory, kind, context);
+      return round4((1 - CONTEXT_RECENCY_WEIGHT) * laplace + CONTEXT_RECENCY_WEIGHT * recent);
+    }
+
     function effectiveRate(memory, kind, context, now) {
       var kindRate = rate(memory, kind);
-      var ctxRate = contextRate(memory, kind, context);
+      var ctxRate = contextEffectiveRate(memory, kind, context);
       var weight = contextWeight(memory, kind, context, now);
       var baseRate = (1 - weight) * kindRate + weight * ctxRate;
       var recent = recentRate(memory, kind);
@@ -1368,7 +1389,7 @@
             });
             actOptions.observation = observation;
             result = act(chosen, actOptions);
-            memory = learnMemory(memory, chosen, result, ts);
+            memory = learnMemory(loadMemory(), chosen, result, ts);
           }
           memory = recordCycle(memory, observation, ts, chosen, result);
           memory = recordTests(memory, observation && observation.tests);
@@ -1798,12 +1819,16 @@
       STALE_AFTER_MS: STALE_AFTER_MS,
       STALE_HALF_LIFE_MS: STALE_HALF_LIFE_MS,
       CONTEXT_WEIGHT: CONTEXT_WEIGHT,
+      CONTEXT_RECENCY_WEIGHT: CONTEXT_RECENCY_WEIGHT,
+      CONTEXT_RECENCY_MIN_TRIES: CONTEXT_RECENCY_MIN_TRIES,
       RECENCY_WEIGHT: RECENCY_WEIGHT,
       BROWSER_KEYS: BROWSER_KEYS,
       createMemory: createMemory,
       normalizeMemory: normalizeMemory,
       rate: rate,
       contextRate: contextRate,
+      contextRecentRate: contextRecentRate,
+      contextEffectiveRate: contextEffectiveRate,
       contextWeight: contextWeight,
       recentRate: recentRate,
       staleFactor: staleFactor,

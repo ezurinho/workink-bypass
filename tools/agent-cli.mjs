@@ -96,6 +96,7 @@ const ACTION_DESCRIPTIONS = {
   fix_agent_docs: 'document every agent action in README.',
   fix_files_list: 'sync the README Files list.',
   repair_agent_memory: 'repair the agent memory file.',
+  compact_agent_memory: 'compact agent memory and fix counts.',
 };
 
 const REPO_AGENT_SECTION = [
@@ -103,10 +104,10 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list or repair memory. When the top action is blocked or cooling down, the next best action is explored.',
-  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context.',
+  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for a while decay back toward 0.5, so old results lose weight.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, repair memory or compact memory. When the top action is blocked or cooling down, the next best action is explored.',
+  '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
   '',
   '### Actions',
   '',
@@ -123,6 +124,7 @@ const REPO_AGENT_SECTION = [
   '- `fix_agent_docs` — document every agent action in README.',
   '- `fix_files_list` — sync the README Files list.',
   '- `repair_agent_memory` — repair the agent memory file.',
+  '- `compact_agent_memory` — compact agent memory and fix counts.',
   '',
   '```bash',
   'node tools/agent-cli.mjs run             # one cycle: observe, decide, act, learn',
@@ -574,6 +576,144 @@ function checkMemoryFile() {
   };
 }
 
+function isNonNegInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Math.floor(value) === value;
+}
+
+function memoryHealthIssues(raw) {
+  const issues = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ['memory is not a JSON object'];
+  const stats = raw.stats && typeof raw.stats === 'object' && !Array.isArray(raw.stats) ? raw.stats : {};
+  Object.keys(stats).forEach((kind) => {
+    const stat = stats[kind];
+    if (!stat || typeof stat !== 'object' || Array.isArray(stat)) {
+      issues.push('stats.' + kind + ' is not an object');
+      return;
+    }
+    if (!isNonNegInt(stat.wins) || !isNonNegInt(stat.losses)) {
+      issues.push('stats.' + kind + ' has invalid win/loss counts');
+      return;
+    }
+    if (!isNonNegInt(stat.tries) || stat.tries !== stat.wins + stat.losses) {
+      issues.push('stats.' + kind + ' tries does not match wins+losses');
+    }
+    if (stat.wins + stat.losses === 0) issues.push('stats.' + kind + ' has no outcomes');
+  });
+  if (raw.contexts !== undefined) {
+    if (!raw.contexts || typeof raw.contexts !== 'object' || Array.isArray(raw.contexts)) {
+      issues.push('contexts is not an object');
+    } else {
+      Object.keys(raw.contexts).forEach((kind) => {
+        const map = raw.contexts[kind];
+        if (!map || typeof map !== 'object' || Array.isArray(map)) {
+          issues.push('contexts.' + kind + ' is not an object');
+          return;
+        }
+        if (!Object.prototype.hasOwnProperty.call(stats, kind)) issues.push('contexts for unknown kind ' + kind);
+        Object.keys(map).forEach((context) => {
+          const stat = map[context];
+          if (!stat || typeof stat !== 'object' || Array.isArray(stat)) {
+            issues.push('contexts.' + kind + '.' + context + ' is not an object');
+            return;
+          }
+          if (!isNonNegInt(stat.wins) || !isNonNegInt(stat.losses)) {
+            issues.push('contexts.' + kind + '.' + context + ' has invalid win/loss counts');
+            return;
+          }
+          if (!isNonNegInt(stat.tries) || stat.tries !== stat.wins + stat.losses) {
+            issues.push('contexts.' + kind + '.' + context + ' tries does not match wins+losses');
+          }
+          if (stat.wins + stat.losses === 0) issues.push('contexts.' + kind + '.' + context + ' has no outcomes');
+        });
+      });
+    }
+  }
+  const blocked = Array.isArray(raw.blocked) ? raw.blocked : [];
+  const seen = {};
+  blocked.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      issues.push('blocked[' + index + '] is not an object');
+      return;
+    }
+    if (typeof entry.kind !== 'string' || !entry.kind) {
+      issues.push('blocked[' + index + '] has no kind');
+      return;
+    }
+    if (!isNonNegInt(entry.failures) || entry.failures < 2) {
+      issues.push('blocked[' + index + '] has fewer than 2 failures');
+    }
+    const key = entry.kind + '|' + String(entry.context || '');
+    if (seen[key]) issues.push('blocked has a duplicate for ' + entry.kind + ' [' + String(entry.context || '') + ']');
+    seen[key] = true;
+  });
+  const history = Array.isArray(raw.history) ? raw.history : [];
+  if (history.length > core.HISTORY_LIMIT) issues.push('history has more than ' + core.HISTORY_LIMIT + ' entries');
+  history.forEach((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      issues.push('history[' + index + '] is not an object');
+      return;
+    }
+    if (typeof item.kind !== 'string' || !item.kind) issues.push('history[' + index + '] has no kind');
+    if (typeof item.ok !== 'boolean') issues.push('history[' + index + '] has no ok flag');
+  });
+  if (raw.cycles !== undefined && !isNonNegInt(raw.cycles)) issues.push('cycles is not a non-negative integer');
+  if (raw.last_tests !== undefined) {
+    const lastTests = raw.last_tests;
+    if (
+      !lastTests ||
+      typeof lastTests !== 'object' ||
+      Array.isArray(lastTests) ||
+      typeof lastTests.fingerprint !== 'string' ||
+      !lastTests.result ||
+      typeof lastTests.result !== 'object' ||
+      Array.isArray(lastTests.result)
+    ) {
+      issues.push('last_tests is not valid');
+    }
+  }
+  if (
+    raw.last_observation !== undefined &&
+    (!raw.last_observation || typeof raw.last_observation !== 'object' || Array.isArray(raw.last_observation))
+  ) {
+    issues.push('last_observation is not an object');
+  }
+  return issues;
+}
+
+function checkMemoryHealth() {
+  const file = path.join(ROOT, MEMORY_FILE);
+  if (!fs.existsSync(file)) return { name: 'memory_health', ok: true, detail: 'memory file will be created on first run' };
+  let raw;
+  try {
+    raw = JSON.parse(toLf(fs.readFileSync(file, 'utf8')));
+  } catch (err) {
+    return { name: 'memory_health', ok: false, detail: 'memory file is not valid JSON' };
+  }
+  const issues = memoryHealthIssues(raw);
+  if (issues.length) return { name: 'memory_health', ok: false, detail: joinIssues(issues) };
+  const stats = raw.stats && typeof raw.stats === 'object' ? raw.stats : {};
+  let contextEntries = 0;
+  if (raw.contexts && typeof raw.contexts === 'object') {
+    Object.keys(raw.contexts).forEach((kind) => {
+      const map = raw.contexts[kind];
+      if (map && typeof map === 'object') contextEntries += Object.keys(map).length;
+    });
+  }
+  const history = Array.isArray(raw.history) ? raw.history : [];
+  return {
+    name: 'memory_health',
+    ok: true,
+    detail:
+      'memory is consistent (' +
+      Object.keys(stats).length +
+      ' stats, ' +
+      contextEntries +
+      ' context entries, ' +
+      history.length +
+      ' history entries)',
+  };
+}
+
 function parseUserscriptHeader(scriptSource) {
   const text = toLf(scriptSource);
   const start = text.indexOf('// ==UserScript==');
@@ -1019,7 +1159,13 @@ function runTestsCached() {
   const fingerprint = testsFingerprint();
   const memory = loadMemoryFile();
   const saved = memory && memory.last_tests;
-  if (saved && saved.fingerprint === fingerprint && saved.result && typeof saved.result === 'object') {
+  if (
+    saved &&
+    saved.fingerprint === fingerprint &&
+    saved.result &&
+    typeof saved.result === 'object' &&
+    Number(saved.result.total) > 0
+  ) {
     const r = saved.result;
     return {
       total: Number(r.total) || 0,
@@ -1158,6 +1304,7 @@ function observe() {
     )
   );
   checks.push(checkMemoryFile());
+  checks.push(checkMemoryHealth());
 
   const errors = [];
   checks.forEach((check) => {
@@ -1216,6 +1363,17 @@ function rules(observation) {
       checks.memory_valid.detail,
       0.92,
       'memory file is valid JSON with the agent schema'
+    );
+  }
+
+  if (checks.memory_valid && checks.memory_valid.ok && checks.memory_health && !checks.memory_health.ok) {
+    add(
+      'compact_agent_memory',
+      MEMORY_FILE,
+      'Compact agent memory',
+      checks.memory_health.detail,
+      0.91,
+      'memory stats, contexts, blocked and history are consistent'
     );
   }
 
@@ -1688,7 +1846,9 @@ const actions = {
         core.RECENCY_ALPHA +
         '). The context weight grows with context confidence up to ' +
         core.CONTEXT_WEIGHT +
-        ' and fades when that context is stale, so a new or stale context leans on the kind rate first. A failure streak lowers the score by ' +
+        ' and fades when that context is stale, so a new or stale context leans on the kind rate first. Once a context has ' +
+        core.CONTEXT_RECENCY_MIN_TRIES +
+        ' tries, its recent results also count more. A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
         '% for each failure in a row (capped at 4) until a success resets it. Rates that have not run for ' +
         Math.round(core.STALE_AFTER_MS / 3600000) +
@@ -1976,6 +2136,140 @@ const actions = {
       ok: true,
       changed: [archiveRel, MEMORY_FILE],
       detail: 'archived broken memory to ' + archiveRel + ' and started fresh',
+    };
+  },
+
+  compact_agent_memory(candidate, options = {}) {
+    const file = path.join(ROOT, MEMORY_FILE);
+    if (!fs.existsSync(file)) return { ok: true, changed: [], detail: 'memory file does not exist yet' };
+    let raw;
+    try {
+      raw = JSON.parse(toLf(fs.readFileSync(file, 'utf8')));
+    } catch (err) {
+      return { ok: false, changed: [], detail: 'memory file is not valid JSON; repair_agent_memory replaces it' };
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, changed: [], detail: 'memory is not a JSON object; repair_agent_memory replaces it' };
+    }
+    const nonNeg = (value) => Math.max(0, Math.floor(Number(value) || 0));
+    const fixStat = (stat) => {
+      const wins = nonNeg(stat.wins);
+      const losses = nonNeg(stat.losses);
+      if (wins + losses === 0) return null;
+      const out = Object.assign({}, stat, { wins, losses, tries: wins + losses });
+      if (!Number.isFinite(Number(out.ema))) {
+        out.ema = Math.round(((wins + 1) / (wins + losses + 2)) * 10000) / 10000;
+      }
+      out.streak = nonNeg(out.streak);
+      return out;
+    };
+    const next = { version: 1, stats: {}, blocked: [], history: [] };
+    const rawStats = raw.stats && typeof raw.stats === 'object' && !Array.isArray(raw.stats) ? raw.stats : {};
+    Object.keys(rawStats).forEach((kind) => {
+      const stat = rawStats[kind];
+      if (!kind || !stat || typeof stat !== 'object' || Array.isArray(stat)) return;
+      const fixed = fixStat(stat);
+      if (fixed) next.stats[kind] = fixed;
+    });
+    const rawBlocked = Array.isArray(raw.blocked) ? raw.blocked : [];
+    const blockedByKey = {};
+    rawBlocked.forEach((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+      if (typeof entry.kind !== 'string' || !entry.kind) return;
+      const context = typeof entry.context === 'string' ? entry.context : '';
+      const failures = nonNeg(entry.failures);
+      if (failures < 2) return;
+      const since = typeof entry.since === 'string' && entry.since ? entry.since : null;
+      let retryAfter = typeof entry.retry_after === 'string' && entry.retry_after ? entry.retry_after : null;
+      if (!retryAfter && since) {
+        const sinceMs = Date.parse(since);
+        if (Number.isFinite(sinceMs)) retryAfter = new Date(sinceMs + core.cooldownMs(failures)).toISOString();
+      }
+      const detail = typeof entry.detail === 'string' ? entry.detail.slice(0, 300) : '';
+      const key = entry.kind + '|' + context;
+      const existing = blockedByKey[key];
+      if (existing) {
+        if (failures > existing.failures) {
+          existing.failures = failures;
+          existing.retry_after = retryAfter || existing.retry_after;
+          existing.detail = detail || existing.detail;
+        } else {
+          existing.retry_after = existing.retry_after || retryAfter;
+          existing.detail = existing.detail || detail;
+        }
+        existing.since = existing.since || since;
+      } else {
+        blockedByKey[key] = { kind: entry.kind, context, failures, since, retry_after: retryAfter, detail };
+      }
+    });
+    next.blocked = Object.keys(blockedByKey).map((key) => blockedByKey[key]);
+    const rawHistory = Array.isArray(raw.history) ? raw.history : [];
+    rawHistory.forEach((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+      if (typeof item.kind !== 'string' || !item.kind) return;
+      if (typeof item.ok !== 'boolean') return;
+      next.history.push({
+        ts: typeof item.ts === 'string' ? item.ts : '',
+        kind: item.kind,
+        context: typeof item.context === 'string' ? item.context : '',
+        score: Number.isFinite(Number(item.score)) ? Number(item.score) : 0,
+        ok: item.ok,
+        detail: typeof item.detail === 'string' ? item.detail.slice(0, 500) : '',
+      });
+    });
+    if (next.history.length > core.HISTORY_LIMIT) {
+      next.history = next.history.slice(next.history.length - core.HISTORY_LIMIT);
+    }
+    if (raw.contexts && typeof raw.contexts === 'object' && !Array.isArray(raw.contexts)) {
+      const contexts = {};
+      Object.keys(raw.contexts).forEach((kind) => {
+        if (!next.stats[kind]) return;
+        const map = raw.contexts[kind];
+        if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+        const fixedMap = {};
+        Object.keys(map).forEach((context) => {
+          const stat = map[context];
+          if (!context || !stat || typeof stat !== 'object' || Array.isArray(stat)) return;
+          const fixed = fixStat(stat);
+          if (fixed) fixedMap[context] = fixed;
+        });
+        if (Object.keys(fixedMap).length) contexts[kind] = fixedMap;
+      });
+      if (Object.keys(contexts).length) next.contexts = contexts;
+    }
+    if (raw.cycles !== undefined) next.cycles = nonNeg(raw.cycles);
+    if (raw.last_observation && typeof raw.last_observation === 'object' && !Array.isArray(raw.last_observation)) {
+      next.last_observation = raw.last_observation;
+    }
+    if (
+      raw.last_tests &&
+      typeof raw.last_tests === 'object' &&
+      !Array.isArray(raw.last_tests) &&
+      typeof raw.last_tests.fingerprint === 'string' &&
+      raw.last_tests.result &&
+      typeof raw.last_tests.result === 'object' &&
+      !Array.isArray(raw.last_tests.result)
+    ) {
+      next.last_tests = raw.last_tests;
+    }
+    const nextText = JSON.stringify(next, null, 2) + '\n';
+    const currentText = toLf(fs.readFileSync(file, 'utf8'));
+    if (nextText === currentText) return { ok: true, changed: [], detail: 'memory is already compact' };
+    if (options.dryRun) return { ok: true, changed: [MEMORY_FILE], detail: 'dry run: would compact agent memory' };
+    saveMemory(next);
+    const check = checkMemoryHealth();
+    if (!check.ok) {
+      return { ok: false, changed: [MEMORY_FILE], detail: 'compacted memory but the check failed: ' + check.detail };
+    }
+    return {
+      ok: true,
+      changed: [MEMORY_FILE],
+      detail:
+        'compacted agent memory (' +
+        Object.keys(next.stats).length +
+        ' stats, ' +
+        next.history.length +
+        ' history entries)',
     };
   },
 };

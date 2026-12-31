@@ -697,6 +697,8 @@ test('userscript exports the shared agent contract', () => {
     'learn',
     'rate',
     'contextRate',
+    'contextRecentRate',
+    'contextEffectiveRate',
     'contextWeight',
     'recentRate',
     'effectiveRate',
@@ -736,6 +738,8 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.STALE_AFTER_MS, 12 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.STALE_HALF_LIFE_MS, 3 * 24 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.CONTEXT_WEIGHT, 0.5);
+  assert.equal(AGENT_CORE.CONTEXT_RECENCY_WEIGHT, 0.4);
+  assert.equal(AGENT_CORE.CONTEXT_RECENCY_MIN_TRIES, 4);
   assert.equal(AGENT_CORE.RECENCY_WEIGHT, 0.4);
 });
 
@@ -1015,7 +1019,7 @@ test('agent context weight fades with context age', () => {
   assert.ok(staleWeight < 0.01);
   assert.equal(core.contextWeight(memory, 'fix_docs', 'new', now), 0.25);
   const kindRate = core.rate(memory, 'fix_docs');
-  const ctxRate = core.contextRate(memory, 'fix_docs', 'old');
+  const ctxRate = core.contextEffectiveRate(memory, 'fix_docs', 'old');
   const recent = core.recentRate(memory, 'fix_docs');
   const expected = Math.round((0.6 * ((1 - staleWeight) * kindRate + staleWeight * ctxRate) + 0.4 * recent) * 10000) / 10000;
   const staleEffective = core.effectiveRate(memory, 'fix_docs', 'old', now);
@@ -1023,6 +1027,36 @@ test('agent context weight fades with context age', () => {
   assert.equal(staleEffective, expected);
   assert.ok(staleEffective < noDecayEffective, 'stale context loses its pull');
   assert.ok(staleEffective > 0.5);
+});
+
+test('agent context recency reacts after four tries', () => {
+  let memory = core.createMemory();
+  const docs = fakeCandidate('fix_docs', 0.8, 'docs');
+  for (let i = 0; i < 3; i += 1) {
+    memory = core.learn(memory, docs, { ok: true }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  assert.equal(core.contextEffectiveRate(memory, 'fix_docs', 'docs'), core.contextRate(memory, 'fix_docs', 'docs'));
+  memory = core.learn(memory, docs, { ok: true }, '2026-12-29T20:00:03Z');
+  const laplaceBefore = core.contextRate(memory, 'fix_docs', 'docs');
+  const recentBefore = core.contextRecentRate(memory, 'fix_docs', 'docs');
+  const effectiveBefore = core.contextEffectiveRate(memory, 'fix_docs', 'docs');
+  assert.equal(Math.round(laplaceBefore * 10000) / 10000, 0.8333);
+  assert.ok(recentBefore > laplaceBefore);
+  assert.equal(effectiveBefore, Math.round((0.6 * laplaceBefore + 0.4 * recentBefore) * 10000) / 10000);
+  assert.ok(effectiveBefore > laplaceBefore);
+
+  memory = core.learn(memory, docs, { ok: false }, '2026-12-29T20:00:04Z');
+  const laplaceAfter = core.contextRate(memory, 'fix_docs', 'docs');
+  const effectiveAfter = core.contextEffectiveRate(memory, 'fix_docs', 'docs');
+  assert.ok(effectiveAfter < laplaceAfter, 'context recency drops faster');
+  assert.ok(effectiveBefore - effectiveAfter > laplaceBefore - laplaceAfter);
+  const weight = core.contextWeight(memory, 'fix_docs', 'docs');
+  const expected = Math.round(
+    (0.6 * ((1 - weight) * core.rate(memory, 'fix_docs') + weight * effectiveAfter) +
+      0.4 * core.recentRate(memory, 'fix_docs')) *
+      10000
+  ) / 10000;
+  assert.equal(core.effectiveRate(memory, 'fix_docs', 'docs'), expected);
 });
 
 test('agent recency rate reacts faster than the Laplace rate', () => {
@@ -1332,9 +1366,16 @@ test('agent time decay pulls stale rates back toward 0.5', () => {
   const early = core.effectiveRate(memory, 'sync_version', 'version', '2026-12-29T21:00:00Z');
   assert.equal(early, core.effectiveRate(memory, 'sync_version', 'version'));
   assert.equal(core.staleFactor(memory, 'sync_version', '2026-12-29T21:00:00Z'), 1);
-  assert.equal(core.staleFactor(memory, 'sync_version', '2027-01-02T08:00:00Z'), 0.5);
-  const decayed = core.effectiveRate(memory, 'sync_version', 'version', '2027-01-02T08:00:00Z');
-  assert.equal(decayed, Math.round((0.5 + (early - 0.5) * 0.5) * 10000) / 10000);
+  const later = '2027-01-02T08:00:00Z';
+  assert.equal(core.staleFactor(memory, 'sync_version', later), 0.5);
+  const decayed = core.effectiveRate(memory, 'sync_version', 'version', later);
+  const weight = core.contextWeight(memory, 'sync_version', 'version', later);
+  const base =
+    0.6 *
+      ((1 - weight) * core.rate(memory, 'sync_version') +
+        weight * core.contextEffectiveRate(memory, 'sync_version', 'version')) +
+    0.4 * core.recentRate(memory, 'sync_version');
+  assert.equal(decayed, Math.round((0.5 + (base - 0.5) * 0.5) * 10000) / 10000);
   assert.ok(decayed > 0.5 && decayed < early);
   assert.equal(core.staleFactor(memory, 'unknown_kind', '2027-01-02T08:00:00Z'), 1);
 });
@@ -2020,7 +2061,7 @@ test('real CLI documents the agent actions in README', () => {
     const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     const afterCheck = after.observation.checks.find((check) => check.name === 'docs_agent_actions');
     assert.equal(afterCheck.ok, true);
-    assert.match(afterCheck.detail, /README lists all 13 agent actions/);
+    assert.match(afterCheck.detail, /README lists all 14 agent actions/);
 
     const partial = original.replace(/^- `fix_files_list` — .*\n/m, '');
     assert.notEqual(partial, original);
@@ -2073,6 +2114,151 @@ test('real CLI repairs the package manifest', () => {
     const okCheck = next.observation.checks.find((check) => check.name === 'package_manifest');
     assert.equal(okCheck.ok, true);
     assert.equal(next.chosen.kind, 'write_round_notes');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI checks memory health and compacts broken counts', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const memDir = path.join(dir, '.agent');
+    const memPath = path.join(memDir, 'memory.json');
+    fs.mkdirSync(memDir, { recursive: true });
+    const brokenMemory = {
+      version: 1,
+      stats: {
+        fix_docs: {
+          wins: 2,
+          losses: 0,
+          tries: 5,
+          last: '2026-12-29T20:00:00Z',
+          ema: 0.8,
+          streak: 0,
+        },
+        empty_kind: {
+          wins: 0,
+          losses: 0,
+          tries: 0,
+          last: null,
+          ema: 0.5,
+          streak: 0,
+        },
+      },
+      contexts: {
+        fix_docs: {
+          docs: {
+            wins: 1,
+            losses: 0,
+            tries: 3,
+            last: '2026-12-29T20:00:00Z',
+            ema: 0.7,
+            streak: 0,
+          },
+        },
+        ghost: {
+          x: { wins: 1, losses: 0, tries: 1, ema: 0.7, streak: 0 },
+        },
+      },
+      blocked: [
+        { kind: 'fix_docs', context: 'docs', failures: 1, since: '2026-12-29T20:00:00Z' },
+        { kind: 'sync_version', context: 'version', failures: 2, since: '2026-12-29T20:00:00Z', detail: 'old' },
+        { kind: 'sync_version', context: 'version', failures: 3, since: '2026-12-29T20:00:00Z', detail: 'new' },
+      ],
+      history: [
+        { ts: 't1', kind: 'fix_docs', context: 'docs', score: 0.5, ok: true, detail: 'a' },
+        { ts: 't2', kind: '', context: 'x', ok: true },
+      ],
+      cycles: 4,
+    };
+    const brokenText = JSON.stringify(brokenMemory, null, 2) + '\n';
+    fs.writeFileSync(memPath, brokenText);
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'compact_agent_memory');
+    assert.equal(dry.result, null);
+    const healthCheck = dry.observation.checks.find((check) => check.name === 'memory_health');
+    assert.equal(healthCheck.ok, false);
+    assert.match(healthCheck.detail, /tries does not match/);
+    assert.equal(fs.readFileSync(memPath, 'utf8'), brokenText);
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'compact_agent_memory');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('.agent/memory.json'), true);
+    const fixed = JSON.parse(fs.readFileSync(memPath, 'utf8'));
+    assert.deepEqual(fixed.stats.fix_docs, {
+      wins: 2,
+      losses: 0,
+      tries: 2,
+      last: '2026-12-29T20:00:00Z',
+      ema: 0.8,
+      streak: 0,
+    });
+    assert.equal(fixed.stats.empty_kind, undefined);
+    assert.deepEqual(fixed.contexts.fix_docs.docs, {
+      wins: 1,
+      losses: 0,
+      tries: 1,
+      last: '2026-12-29T20:00:00Z',
+      ema: 0.7,
+      streak: 0,
+    });
+    assert.equal(fixed.contexts.ghost, undefined);
+    assert.equal(fixed.blocked.length, 1);
+    assert.equal(fixed.blocked[0].kind, 'sync_version');
+    assert.equal(fixed.blocked[0].failures, 3);
+    assert.equal(fixed.blocked[0].detail, 'new');
+    assert.equal(fixed.blocked[0].retry_after, '2026-12-29T21:00:00.000Z');
+    assert.equal(fixed.stats.compact_agent_memory.wins, 1);
+    assert.equal(fixed.stats.compact_agent_memory.tries, 1);
+    assert.equal(fixed.history.length, 2);
+    assert.equal(fixed.history[0].kind, 'fix_docs');
+    assert.equal(fixed.history[1].kind, 'compact_agent_memory');
+    assert.equal(fixed.history[1].ok, true);
+    assert.equal(fixed.cycles, 5);
+
+    const next = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const healthAfter = next.observation.checks.find((check) => check.name === 'memory_health');
+    assert.equal(healthAfter.ok, true);
+    assert.match(healthAfter.detail, /memory is consistent/);
+    assert.equal(next.chosen.kind, 'write_round_notes');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI ignores empty cached test runs', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const first = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(first.observation.tests.cached, false);
+    assert.equal(first.observation.tests.total, 1);
+    const fingerprint = first.observation.tests.fingerprint;
+    const memDir = path.join(dir, '.agent');
+    fs.mkdirSync(memDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(memDir, 'memory.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          stats: {},
+          blocked: [],
+          history: [],
+          last_tests: {
+            fingerprint,
+            result: { total: 0, passed: 0, failed: 1, skipped: 0, command: 'node --test' },
+          },
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    const second = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(second.observation.tests.cached, false);
+    assert.equal(second.observation.tests.total, 1);
+    assert.equal(second.observation.tests.passed, 1);
+    assert.equal(second.observation.tests.failed, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
