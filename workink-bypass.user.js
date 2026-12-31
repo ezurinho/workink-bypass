@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Work.ink Bypass
 // @namespace    https://github.com/ezurinho/workink-bypass
-// @version      1.10.0
+// @version      1.11.0
 // @description  Skips the work.ink ad steps and sends you straight to the destination.
 // @author       ezurinho
 // @match        *://work.ink/*
@@ -23,7 +23,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.10.0'; // synced to package.json by the repo agent
+  const SCRIPT_VERSION = '1.11.0'; // synced to package.json by the repo agent
 
   /* ------------------------------------------------------------------ *
    *  Settings
@@ -528,6 +528,9 @@
     var CONFIDENCE_PRIOR = 4;
     var EXPLORE_PENALTY = 0.5;
     var STREAK_PENALTY = 0.85;
+    var WIN_STREAK_MIN = 4;
+    var WIN_STREAK_BONUS = 0.05;
+    var WIN_STREAK_BONUS_MAX = 0.15;
     var RECENT_HISTORY_WINDOW = 20;
     var STALE_AFTER_MS = 12 * 60 * 60 * 1000;
     var STALE_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -947,6 +950,38 @@
       return 1 - (1 - base) * decay;
     }
 
+    function winStreakState(memory, kind, context) {
+      var history = memory && Array.isArray(memory.history) ? memory.history : [];
+      var kindCount = 0;
+      var kindLast = null;
+      var ctxCount = 0;
+      var ctxLast = null;
+      for (var i = history.length - 1; i >= 0; i -= 1) {
+        var item = history[i];
+        if (!item || item.kind !== kind) continue;
+        if (!item.ok) break;
+        kindCount += 1;
+        if (!kindLast && item.ts) kindLast = item.ts;
+      }
+      for (var j = history.length - 1; j >= 0; j -= 1) {
+        var entry = history[j];
+        if (!entry || entry.kind !== kind || contextOf(entry) !== context) continue;
+        if (!entry.ok) break;
+        ctxCount += 1;
+        if (!ctxLast && entry.ts) ctxLast = entry.ts;
+      }
+      if (kindCount >= ctxCount) return { streak: kindCount, last: kindLast };
+      return { streak: ctxCount, last: ctxLast };
+    }
+
+    function winStreakBoost(memory, kind, context, now) {
+      var info = winStreakState(memory, kind, context);
+      if (info.streak < WIN_STREAK_MIN) return 1;
+      var extra = info.streak - (WIN_STREAK_MIN - 1);
+      var bonus = Math.min(extra * WIN_STREAK_BONUS, WIN_STREAK_BONUS_MAX);
+      return round4(1 + bonus * staleDecay(info.last, now));
+    }
+
     function isBlocked(memory, candidate, now) {
       if (!candidate) return false;
       var kind = String(candidate.kind || '');
@@ -1129,8 +1164,10 @@
           var streak = streakOf(mem, kind, context);
           var stale = staleFactor(mem, kind, now) < 1;
           var cautionFactor = streakCaution(mem, kind, context, now, blockedNow);
+          var winBoost = winStreakBoost(mem, kind, context, now);
           var score = scoreCandidate(base, learned);
           if (streak > 0) score = round4(score * cautionFactor);
+          if (winBoost > 1) score = round4(score * winBoost);
           if (retry) score = round4(score * EXPLORE_PENALTY);
           return {
             id: String(item.id || kind + ':' + context),
@@ -1848,6 +1885,9 @@
       RECENCY_ALPHA: RECENCY_ALPHA,
       CONFIDENCE_PRIOR: CONFIDENCE_PRIOR,
       STREAK_PENALTY: STREAK_PENALTY,
+      WIN_STREAK_MIN: WIN_STREAK_MIN,
+      WIN_STREAK_BONUS: WIN_STREAK_BONUS,
+      WIN_STREAK_BONUS_MAX: WIN_STREAK_BONUS_MAX,
       RECENT_HISTORY_WINDOW: RECENT_HISTORY_WINDOW,
       STALE_AFTER_MS: STALE_AFTER_MS,
       STALE_HALF_LIFE_MS: STALE_HALF_LIFE_MS,
@@ -1871,6 +1911,7 @@
       recentHitRate: recentHitRate,
       streakOf: streakOf,
       streakCaution: streakCaution,
+      winStreakBoost: winStreakBoost,
       isBlocked: isBlocked,
       isCooledDown: isCooledDown,
       cooldownMs: cooldownMs,

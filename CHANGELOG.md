@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.11.0 — 2026-12-31
+
+### Added
+- New check `license_file` and action `fix_license`: verifies LICENSE is MIT with an ezurinho copyright line and restores the standard MIT license file when it is missing or broken.
+- Win streak momentum: an action with 4 or more wins in a row gets a small score bonus (5% per extra win, capped at 15%). The bonus fades with age and a failure resets it.
+
+### Changed
+- Decision rules: license repair runs after README truth and before the CI workflow check.
+- `write_round_notes` and the README Repo agent section describe the win streak momentum and the license check.
+- Tests: new tests for win streak momentum and the license check.
+
 ## 1.10.0 — 2026-12-31
 
 ### Added

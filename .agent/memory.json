@@ -26,27 +26,27 @@
       "streak": 0
     },
     "write_round_notes": {
-      "wins": 7,
+      "wins": 8,
       "losses": 0,
-      "tries": 7,
-      "last": "2026-12-31T03:41:04.156Z",
-      "ema": 0.9755,
+      "tries": 8,
+      "last": "2026-12-31T05:36:54.683Z",
+      "ema": 0.9841,
       "streak": 0
     },
     "update_research_index": {
-      "wins": 6,
+      "wins": 7,
       "losses": 0,
-      "tries": 6,
-      "last": "2026-12-31T03:45:56.274Z",
-      "ema": 0.9623,
+      "tries": 7,
+      "last": "2026-12-31T05:38:43.133Z",
+      "ema": 0.9755,
       "streak": 0
     },
     "fix_files_list": {
-      "wins": 6,
+      "wins": 7,
       "losses": 0,
-      "tries": 6,
-      "last": "2026-12-31T03:46:06.755Z",
-      "ema": 0.9623,
+      "tries": 7,
+      "last": "2026-12-31T05:38:53.717Z",
+      "ema": 0.9755,
       "streak": 0
     },
     "add_ci_workflow": {
@@ -259,6 +259,30 @@
       "score": 0.3792,
       "ok": true,
       "detail": "synced README Files section with 13 file(s)"
+    },
+    {
+      "ts": "2026-12-31T05:36:54.683Z",
+      "kind": "write_round_notes",
+      "context": "docs/research/round-1.11.0.md",
+      "score": 0.4652,
+      "ok": true,
+      "detail": "wrote docs/research/round-1.11.0.md with 5 change note(s)"
+    },
+    {
+      "ts": "2026-12-31T05:38:43.133Z",
+      "kind": "update_research_index",
+      "context": "docs/research/README.md",
+      "score": 0.4645,
+      "ok": true,
+      "detail": "wrote docs/research/README.md with 8 round note(s)"
+    },
+    {
+      "ts": "2026-12-31T05:38:53.717Z",
+      "kind": "fix_files_list",
+      "context": "README.md",
+      "score": 0.4429,
+      "ok": true,
+      "detail": "synced README Files section with 13 file(s)"
     }
   ],
   "contexts": {
@@ -348,25 +372,33 @@
         "last": "2026-12-31T03:41:04.156Z",
         "ema": 0.675,
         "streak": 0
+      },
+      "docs/research/round-1.11.0.md": {
+        "wins": 1,
+        "losses": 0,
+        "tries": 1,
+        "last": "2026-12-31T05:36:54.683Z",
+        "ema": 0.675,
+        "streak": 0
       }
     },
     "update_research_index": {
       "docs/research/README.md": {
-        "wins": 6,
+        "wins": 7,
         "losses": 0,
-        "tries": 6,
-        "last": "2026-12-31T03:45:56.274Z",
-        "ema": 0.9623,
+        "tries": 7,
+        "last": "2026-12-31T05:38:43.133Z",
+        "ema": 0.9755,
         "streak": 0
       }
     },
     "fix_files_list": {
       "README.md": {
-        "wins": 6,
+        "wins": 7,
         "losses": 0,
-        "tries": 6,
-        "last": "2026-12-31T03:46:06.755Z",
-        "ema": 0.9623,
+        "tries": 7,
+        "last": "2026-12-31T05:38:53.717Z",
+        "ema": 0.9755,
         "streak": 0
       }
     },
@@ -381,26 +413,26 @@
       }
     }
   },
-  "cycles": 37,
+  "cycles": 41,
   "last_observation": {
-    "ts": "2026-12-31T03:51:08.487Z",
-    "version": "1.10.0",
-    "checks_ok": 22,
-    "checks_total": 22,
+    "ts": "2026-12-31T05:39:01.959Z",
+    "version": "1.11.0",
+    "checks_ok": 23,
+    "checks_total": 23,
     "failed": [],
     "tests": {
-      "passed": 105,
-      "total": 105,
+      "passed": 107,
+      "total": 107,
       "failed": 0
     },
     "action": null,
     "ok": null
   },
   "last_tests": {
-    "fingerprint": "6000a8b6271a5c5612af076a51572429dd67f746f0fbcd73fc6475c28edf8b27",
+    "fingerprint": "b989a429f2b05be72ed88eeb9a6b118bf09302f847a749c3dd2419306b9b226f",
     "result": {
-      "total": 105,
-      "passed": 105,
+      "total": 107,
+      "passed": 107,
       "failed": 0,
       "skipped": 0,
       "command": "node --test",

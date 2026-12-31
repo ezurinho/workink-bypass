@@ -707,6 +707,7 @@ test('userscript exports the shared agent contract', () => {
     'recentHitRate',
     'streakOf',
     'streakCaution',
+    'winStreakBoost',
     'staleFactor',
     'isBlocked',
     'isCooledDown',
@@ -735,6 +736,9 @@ test('userscript exports the shared agent contract', () => {
   assert.equal(AGENT_CORE.RECENCY_ALPHA, 0.35);
   assert.equal(AGENT_CORE.CONFIDENCE_PRIOR, 4);
   assert.equal(AGENT_CORE.STREAK_PENALTY, 0.85);
+  assert.equal(AGENT_CORE.WIN_STREAK_MIN, 4);
+  assert.equal(AGENT_CORE.WIN_STREAK_BONUS, 0.05);
+  assert.equal(AGENT_CORE.WIN_STREAK_BONUS_MAX, 0.15);
   assert.equal(AGENT_CORE.RECENT_HISTORY_WINDOW, 20);
   assert.equal(AGENT_CORE.STALE_AFTER_MS, 12 * 60 * 60 * 1000);
   assert.equal(AGENT_CORE.STALE_HALF_LIFE_MS, 3 * 24 * 60 * 60 * 1000);
@@ -1185,6 +1189,43 @@ test('agent failure caution fades with age', () => {
   assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', '2026-12-29T20:10:00Z', true), 0.85);
   assert.equal(core.streakCaution(memory, 'fix_docs', 'docs', '2027-01-02T08:00:01Z', true), 0.925);
   assert.ok(Math.abs(core.streakCaution(memory, 'fix_docs', 'other', '2026-12-29T20:10:00Z') - 0.7225) < 1e-9);
+});
+
+test('agent win streak momentum boosts proven actions and fades with age', () => {
+  let memory = core.createMemory();
+  const candidate = fakeCandidate('sync_version', 0.9, 'version');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1);
+  for (let i = 0; i < 3; i += 1) {
+    memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:0' + i + 'Z');
+  }
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1);
+  const three = core.rankCandidates([candidate], memory, { now: '2026-12-29T21:00:00Z' });
+  assert.equal(three[0].score, core.scoreCandidate(0.9, three[0].learned_rate));
+
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:03Z');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version', '2026-12-29T21:00:00Z'), 1.05);
+  const four = core.rankCandidates([candidate], memory, { now: '2026-12-29T21:00:00Z' });
+  assert.equal(
+    four[0].score,
+    Math.round(core.scoreCandidate(0.9, four[0].learned_rate) * 1.05 * 10000) / 10000
+  );
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:04Z');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1.1);
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:05Z');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1.15);
+  memory = core.learn(memory, candidate, { ok: true }, '2026-12-29T20:00:06Z');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1.15);
+
+  const later = '2027-01-02T08:00:06Z';
+  assert.equal(core.staleFactor(memory, 'sync_version', later), 0.5);
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version', later), 1.075);
+  const faded = core.rankCandidates([candidate], memory, { now: later });
+  assert.equal(
+    faded[0].score,
+    Math.round(core.scoreCandidate(0.9, faded[0].learned_rate) * 1.075 * 10000) / 10000
+  );
+  memory = core.learn(memory, candidate, { ok: false }, '2026-12-29T20:00:07Z');
+  assert.equal(core.winStreakBoost(memory, 'sync_version', 'version'), 1);
 });
 
 test('agent verifies action results and learns from a failed check', () => {
@@ -2200,7 +2241,7 @@ test('real CLI documents the agent actions in README', () => {
     const after = JSON.parse(runCli(dir, ['run', '--json']).stdout);
     const afterCheck = after.observation.checks.find((check) => check.name === 'docs_agent_actions');
     assert.equal(afterCheck.ok, true);
-    assert.match(afterCheck.detail, /README lists all 15 agent actions/);
+    assert.match(afterCheck.detail, /README lists all 16 agent actions/);
 
     const partial = original.replace(/^- `fix_files_list` — .*\n/m, '');
     assert.notEqual(partial, original);
@@ -2253,6 +2294,48 @@ test('real CLI repairs the package manifest', () => {
     const okCheck = next.observation.checks.find((check) => check.name === 'package_manifest');
     assert.equal(okCheck.ok, true);
     assert.equal(next.chosen.kind, 'write_round_notes');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real CLI checks and restores the MIT license file', () => {
+  const dir = copyRepoToTemp();
+  try {
+    const licensePath = path.join(dir, 'LICENSE');
+    const original = fs.readFileSync(licensePath, 'utf8').replace(/\r\n/g, '\n');
+    fs.writeFileSync(licensePath, 'Not a license.\n');
+
+    const dry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(dry.chosen.kind, 'fix_license');
+    assert.equal(dry.result, null);
+    const licenseCheck = dry.observation.checks.find((check) => check.name === 'license_file');
+    assert.equal(licenseCheck.ok, false);
+    assert.match(licenseCheck.detail, /LICENSE is not MIT/);
+    assert.equal(fs.readFileSync(licensePath, 'utf8'), 'Not a license.\n');
+
+    const real = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(real.chosen.kind, 'fix_license');
+    assert.equal(real.result.ok, true);
+    assert.equal(real.result.changed.includes('LICENSE'), true);
+    assert.equal(fs.readFileSync(licensePath, 'utf8').replace(/\r\n/g, '\n'), original);
+    const fixed = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    const okCheck = fixed.observation.checks.find((check) => check.name === 'license_file');
+    assert.equal(okCheck.ok, true);
+    assert.match(okCheck.detail, /LICENSE is MIT with ezurinho copyright/);
+    assert.equal(fixed.chosen.kind, 'write_round_notes');
+
+    fs.rmSync(licensePath);
+    const missingDry = JSON.parse(runCli(dir, ['run', '--dry-run', '--json']).stdout);
+    assert.equal(missingDry.chosen.kind, 'fix_license');
+    const missingCheck = missingDry.observation.checks.find((check) => check.name === 'license_file');
+    assert.equal(missingCheck.ok, false);
+    assert.match(missingCheck.detail, /LICENSE is missing/);
+    const missingReal = JSON.parse(runCli(dir, ['run', '--json']).stdout);
+    assert.equal(missingReal.chosen.kind, 'fix_license');
+    assert.equal(missingReal.result.ok, true);
+    assert.match(missingReal.result.detail, /wrote the MIT LICENSE file/);
+    assert.equal(fs.readFileSync(licensePath, 'utf8').replace(/\r\n/g, '\n'), original);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

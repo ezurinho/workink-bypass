@@ -79,6 +79,31 @@ const CANONICAL_MATCHES = [
   '*://*/direct/?*',
 ];
 
+const LICENSE_TEXT = [
+  'MIT License',
+  '',
+  'Copyright (c) 2026 ezurinho',
+  '',
+  'Permission is hereby granted, free of charge, to any person obtaining a copy',
+  'of this software and associated documentation files (the "Software"), to deal',
+  'in the Software without restriction, including without limitation the rights',
+  'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
+  'copies of the Software, and to permit persons to whom the Software is',
+  'furnished to do so, subject to the following conditions:',
+  '',
+  'The above copyright notice and this permission notice shall be included in all',
+  'copies or substantial portions of the Software.',
+  '',
+  'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+  'IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,',
+  'FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE',
+  'AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER',
+  'LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,',
+  'OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE',
+  'SOFTWARE.',
+  '',
+].join('\n');
+
 const SPANISH_PATTERN =
   /[áéíóúüñ¿¡]|\b(los|las|para|pero|tambien|desde|hasta|cuando|donde|porque|sobre|entre|esto|esta|este|del|que|como|muy|hay|fue|estan|una|uno|unos|unas)\b/i;
 
@@ -89,6 +114,7 @@ const ACTION_DESCRIPTIONS = {
   fix_docs: 'fix README and CHANGELOG docs.',
   fix_readme_truth: 'sync README hosts, keys, shortcuts and defaults with code.',
   fix_package_manifest: 'repair package.json fields and scripts.',
+  fix_license: 'restore the MIT LICENSE file.',
   fix_userscript_header: 'fix userscript header metadata, update URLs and match rules.',
   add_ci_workflow: 'add the CI check workflow.',
   write_round_notes: 'write round notes for this version.',
@@ -105,9 +131,9 @@ const REPO_AGENT_SECTION = [
   '',
   'This repo has its own small agent. No LLM and no chat: it runs a fixed loop with rules and a memory file.',
   '',
-  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, the README agent section, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
-  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it, and that caution fades with age on the same clock as the rate decay. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.',
-  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, sync the README Repo agent section, repair memory or compact memory. After a successful action the agent verifies the matching real check and only records a win when that check passes. A dry run and blocked actions are skipped.',
+  '1. **OBSERVE** — reads real repo signals: version strings, package manifest, license, build freshness, syntax, checksums, `node --test` results, docs, round notes, the research docs index, the README Files list, the README agent actions list, the README agent section, userscript header and panel line, CI workflow and deps. Syntax checks run in process and the test result is cached by a file fingerprint, so repeat cycles are fast; empty test runs are not cached and run again next cycle.',
+  '2. **DECIDE** — turns failed checks into ranked actions. Each action scores `base * (0.25 + 0.75 * rate)`. The learned rate blends the kind rate, the context rate and a recency-weighted rate that reacts faster to new results. The context weight grows with context confidence and fades when that context has not run for a while, so a new or stale context leans on the kind rate first. Once a context has 4 tries, its recent results also count more. A failure streak lowers the score by 15% for each failure in a row (capped at 4) until a success resets it, and that caution fades with age on the same clock as the rate decay. A win streak of 4 or more adds a small momentum bonus (5% per extra win, capped at 15%) that fades with age and resets on a failure. Rates that have not run for a while decay back toward 0.5, so old results lose weight. When the top action is blocked or cooling down, the next best action is explored.',
+  '3. **ACT** — runs the best safe action: sync versions, rebuild the userscript, refresh checksums, fix docs, fix README truth, repair package.json, restore the license, fix the userscript header, write round notes, add the CI check workflow, update the research docs index, document agent actions in README, sync the README Files list, sync the README Repo agent section, repair memory or compact memory. After a successful action the agent verifies the matching real check and only records a win when that check passes. A dry run and blocked actions are skipped.',
   '4. **LEARN** — saves every outcome in `.agent/memory.json`. A win raises the action rate. A failure streak and a win streak are tracked per action and context and reset on the opposite result. An action that fails twice for the same context is blocked with its last error and cooled down for 30 minutes (doubling up to 24 hours) before a retry. If an action says ok but its check still fails, the cycle records a loss with the check detail. `status` shows the recent hit rate over the last 20 outcomes, win streaks (current and best), confidence and context weight per action and context. A memory health check keeps stats, contexts, blocked entries and history consistent.',
   '',
   '### Actions',
@@ -118,6 +144,7 @@ const REPO_AGENT_SECTION = [
   '- `fix_docs` — fix README and CHANGELOG docs.',
   '- `fix_readme_truth` — sync README hosts, keys, shortcuts and defaults with code.',
   '- `fix_package_manifest` — repair package.json fields and scripts.',
+  '- `fix_license` — restore the MIT LICENSE file.',
   '- `fix_userscript_header` — fix userscript header metadata, update URLs and match rules.',
   '- `write_round_notes` — write round notes for this version.',
   '- `add_ci_workflow` — add the CI check workflow.',
@@ -1018,6 +1045,22 @@ function checkDocsAgentSection(readme) {
   return { name: 'docs_agent_section', ok: false, detail: detail };
 }
 
+function checkLicenseFile() {
+  const file = path.join(ROOT, 'LICENSE');
+  if (!fs.existsSync(file)) return { name: 'license_file', ok: false, detail: 'LICENSE is missing' };
+  const text = toLf(fs.readFileSync(file, 'utf8'));
+  const issues = [];
+  if (!/^MIT License\s*$/m.test(text)) issues.push('LICENSE is not MIT');
+  if (!/Copyright \(c\) \d{4} ezurinho/.test(text)) issues.push('LICENSE has no ezurinho copyright line');
+  if (!/Permission is hereby granted, free of charge/.test(text)) issues.push('LICENSE is missing the MIT permission notice');
+  if (!/THE SOFTWARE IS PROVIDED "AS IS"/.test(text)) issues.push('LICENSE is missing the MIT warranty notice');
+  return {
+    name: 'license_file',
+    ok: issues.length === 0,
+    detail: issues.length ? joinIssues(issues) : 'LICENSE is MIT with ezurinho copyright',
+  };
+}
+
 function checkPackageManifest() {
   let pkg;
   try {
@@ -1288,6 +1331,7 @@ function observe() {
 
   checks.push(checkVersionConsistency(versions));
   checks.push(checkPackageManifest());
+  checks.push(checkLicenseFile());
   checks.push(checkBuildFreshness(scriptSource));
   checks.push(Object.assign({ name: 'agent_core_syntax' }, checkSyntax(CORE_FILE)));
   checks.push(Object.assign({ name: 'userscript_syntax' }, checkSyntax(SCRIPT_NAME)));
@@ -1378,6 +1422,7 @@ function verifyAction(candidate) {
   }
   if (kind === 'fix_readme_truth') return checkReadmeTruth(readme, defaultConfig, scriptSource);
   if (kind === 'fix_package_manifest') return checkPackageManifest();
+  if (kind === 'fix_license') return checkLicenseFile();
   if (kind === 'fix_userscript_header') return checkUserscriptHeader(scriptSource);
   if (kind === 'write_round_notes') return checkDocsRoundNotes(versions.package);
   if (kind === 'add_ci_workflow') return checkCiWorkflow();
@@ -1509,6 +1554,17 @@ function rules(observation) {
       checks.readme_truth.detail,
       0.7,
       'README matches hosts, storage keys, shortcuts and defaults in code'
+    );
+  }
+
+  if (checks.license_file && !checks.license_file.ok) {
+    add(
+      'fix_license',
+      'LICENSE',
+      'Restore MIT license',
+      checks.license_file.detail,
+      0.69,
+      'LICENSE is MIT with ezurinho copyright'
     );
   }
 
@@ -1801,6 +1857,29 @@ const actions = {
     return { ok: true, changed: ['package.json'], detail: 'repaired package.json fields and scripts' };
   },
 
+  fix_license(candidate, options = {}) {
+    const file = path.join(ROOT, 'LICENSE');
+    const exists = fs.existsSync(file);
+    if (checkLicenseFile().ok) return { ok: true, changed: [], detail: 'LICENSE is already MIT with ezurinho copyright' };
+    if (options.dryRun) {
+      return {
+        ok: true,
+        changed: ['LICENSE'],
+        detail: exists ? 'dry run: would restore the MIT LICENSE file' : 'dry run: would write the MIT LICENSE file',
+      };
+    }
+    fs.writeFileSync(file, LICENSE_TEXT);
+    const check = checkLicenseFile();
+    if (!check.ok) {
+      return { ok: false, changed: ['LICENSE'], detail: 'wrote LICENSE but the check failed: ' + check.detail };
+    }
+    return {
+      ok: true,
+      changed: ['LICENSE'],
+      detail: exists ? 'restored the MIT LICENSE file' : 'wrote the MIT LICENSE file',
+    };
+  },
+
   fix_userscript_header(candidate, options = {}) {
     const script = readText(SCRIPT_NAME);
     if (!script) return { ok: false, changed: [], detail: SCRIPT_NAME + ' is missing' };
@@ -1921,7 +2000,13 @@ const actions = {
         core.CONTEXT_RECENCY_MIN_TRIES +
         ' tries, its recent results also count more. A failure streak lowers the score by ' +
         Math.round((1 - core.STREAK_PENALTY) * 100) +
-        '% for each failure in a row (capped at 4) until a success resets it, and that caution fades on the same clock as the rate decay. Rates that have not run for ' +
+        '% for each failure in a row (capped at 4) until a success resets it, and that caution fades on the same clock as the rate decay. A win streak of ' +
+        core.WIN_STREAK_MIN +
+        ' or more adds a small momentum bonus (' +
+        Math.round(core.WIN_STREAK_BONUS * 100) +
+        '% per extra win, capped at ' +
+        Math.round(core.WIN_STREAK_BONUS_MAX * 100) +
+        '%) that fades with age and resets on a failure. Rates that have not run for ' +
         Math.round(core.STALE_AFTER_MS / 3600000) +
         ' hours decay back toward 0.5 with a ' +
         Math.round(core.STALE_HALF_LIFE_MS / 86400000) +
